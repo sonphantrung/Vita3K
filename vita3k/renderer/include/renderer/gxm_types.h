@@ -110,6 +110,16 @@ struct SceGxmDepthStencilSurface {
 
 static_assert(sizeof(SceGxmDepthStencilSurface) == 5 * sizeof(uint32_t));
 
+// returns whether the scene can really load the depth/stencil, a surface nothing was stored to has nothing to load
+inline bool resolve_depth_stencil_load(bool &has_stored_data, const SceGxmDepthStencilSurface &surface) {
+    const bool effective_load = surface.force_load && has_stored_data;
+    if (surface.force_store)
+        has_stored_data = true;
+    else if (!surface.force_load)
+        has_stored_data = false;
+    return effective_load;
+}
+
 struct SceGxmContextParams {
     Ptr<void> hostMem;
     uint32_t hostMemSize;
@@ -139,10 +149,10 @@ struct SceGxmDeferredContextParams {
     uint32_t fragmentBufferMemSize;
 };
 
-typedef Ptr<const void> UniformBuffer;
-typedef std::array<UniformBuffer, SCE_GXM_REAL_MAX_UNIFORM_BUFFER> UniformBuffers;
-typedef SceGxmTexture TextureData;
-typedef Ptr<const void> StreamData;
+using UniformBuffer = Ptr<const void>;
+using UniformBuffers = std::array<UniformBuffer, SCE_GXM_REAL_MAX_UNIFORM_BUFFER>;
+using TextureData = SceGxmTexture;
+using StreamData = Ptr<const void>;
 
 struct GxmViewport {
     SceGxmViewportMode enable = SCE_GXM_VIEWPORT_ENABLED;
@@ -174,9 +184,6 @@ struct SceGxmSyncObject {
 
     // timestamp for the last time the object was displayed
     std::atomic<uint32_t> last_display;
-
-    // last signal operation done, given using the global timestamp
-    uint32_t last_operation_global = 0;
 
     // Set during emulated app shutdown to release any waiters blocked on this sync object.
     bool being_deleted = false;
@@ -273,9 +280,13 @@ struct GxmContextState {
     Ptr<void> memory_callback_userdata;
 
     // Visibility buffer
+    Ptr<uint32_t> visibility_buffer;
+    uint32_t visibility_stride = 0;
     bool visibility_enable = false;
-    uint32_t visibility_index;
+    uint32_t visibility_index = 0;
     bool visibility_is_increment = false;
+    bool back_visibility_enable = false;
+    bool back_visibility_used = false;
 
     bool active = false;
 };
@@ -299,7 +310,7 @@ struct SceGxmRegisteredProgram {
     Ptr<const SceGxmProgram> program;
 };
 
-typedef Ptr<SceGxmRegisteredProgram> SceGxmShaderPatcherId;
+using SceGxmShaderPatcherId = Ptr<SceGxmRegisteredProgram>;
 
 typedef Ptr<void> SceGxmShaderPatcherHostAllocCallback(Ptr<void> userData, uint32_t size);
 typedef void SceGxmShaderPatcherHostFreeCallback(Ptr<void> userData, Ptr<void> mem);
@@ -351,6 +362,7 @@ struct SceGxmPrecomputedDraw {
     Ptr<const void> index_data;
     uint32_t vertex_count;
     uint32_t instance_count;
+    int32_t base_vertex;
 };
 
 struct SceGxmPrecomputedFragmentState {

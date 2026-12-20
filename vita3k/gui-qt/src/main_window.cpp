@@ -21,6 +21,7 @@
 #include <gui-qt/apps_list.h>
 #include <gui-qt/apps_list_context_menu.h>
 #include <gui-qt/archive_install_dialog.h>
+#include <gui-qt/cheats_dialog.h>
 #include <gui-qt/controls_dialog.h>
 #include <gui-qt/ctrl_keyboard_filter.h>
 #include <gui-qt/debug_widget.h>
@@ -34,9 +35,12 @@
 #include <gui-qt/live_area_widget.h>
 #include <gui-qt/log_widget.h>
 #include <gui-qt/main_window.h>
+#include <gui-qt/patch_manager_dialog.h>
 #include <gui-qt/persistent_settings.h>
+#include <gui-qt/physical_key_qt.h>
 #include <gui-qt/pkg_install_dialog.h>
 #include <gui-qt/qt_utils.h>
+#include <gui-qt/save_data_manager_dialog.h>
 #include <gui-qt/settings_dialog.h>
 #include <gui-qt/settings_dialog_tooltips.h>
 #include <gui-qt/theme_manager.h>
@@ -87,6 +91,7 @@
 #include <QDropEvent>
 #include <QFileInfo>
 #include <QHBoxLayout>
+#include <QKeyEvent>
 #include <QLineEdit>
 #include <QMenu>
 #include <QMessageBox>
@@ -94,6 +99,7 @@
 #include <QOpenGLContext>
 #include <QPainter>
 #include <QPushButton>
+#include <QShowEvent>
 #include <QSlider>
 #include <QStandardPaths>
 #include <QStatusBar>
@@ -185,10 +191,7 @@ void MainWindow::register_auxiliary_window(QWidget *window) {
 }
 
 void MainWindow::prune_auxiliary_windows() {
-    m_auxiliary_windows.erase(
-        std::remove_if(m_auxiliary_windows.begin(), m_auxiliary_windows.end(),
-            [](const QPointer<QWidget> &window) { return window.isNull(); }),
-        m_auxiliary_windows.end());
+    std::erase_if(m_auxiliary_windows, [](const QPointer<QWidget> &window) { return window.isNull(); });
 }
 
 bool MainWindow::close_auxiliary_windows() {
@@ -228,6 +231,10 @@ void MainWindow::closeEvent(QCloseEvent *event) {
 
         auto *dont_show_again = new QCheckBox(tr("Don't show this again"), &box);
         box.setCheckBox(dont_show_again);
+
+        box.winId();
+        if (auto *handle = box.windowHandle())
+            handle->setTransientParent(m_game_window);
 
         if (box.exec() != QMessageBox::Yes) {
             event->ignore();
@@ -376,8 +383,14 @@ void MainWindow::initialize() {
     m_ui->setupUi(this);
     setObjectName(QStringLiteral("main_window"));
 
+    // Keep the pause/resume toolbar and menu actions in sync with pause requests that
+    // don't originate from this window (e.g. the in-game pause overlay).
+    m_app_session.set_pause_state_changed_callback([this] {
+        QMetaObject::invokeMethod(this, &MainWindow::refresh_emulation_actions, Qt::QueuedConnection);
+    });
+
     this->resize(1280, 720);
-    this->setWindowIcon(QIcon(":/Vita3K.png"));
+    this->setWindowIcon(QIcon(":/org.vita3k.vita3k.svg"));
     this->setWindowTitle(QString::fromStdString(window_title));
 
     emuenv.compat.log_compat_warn = emuenv.cfg.log_compat_warn;
@@ -432,13 +445,23 @@ void MainWindow::initialize() {
     connect(m_ui->trophy_collection_action, &QAction::triggered,
         this, &MainWindow::open_trophy_collection);
 
+    connect(m_ui->cheats_action, &QAction::triggered, this, [this] { open_cheats_for({}, {}); });
+
+    connect(m_ui->save_data_manager_action, &QAction::triggered,
+        this, &MainWindow::open_save_data_manager);
+
     connect(m_ui->vita_themes_action, &QAction::triggered,
         this, &MainWindow::open_vita_themes);
+
+    connect(m_ui->patch_manager_action, &QAction::triggered, this, [this] {
+        auto *dlg = new PatchManagerDialog(emuenv, this);
+        connect(dlg, &QDialog::finished, dlg, &QObject::deleteLater);
+        dlg->exec();
+    });
 
     connect(m_ui->user_management_action, &QAction::triggered,
         this, &MainWindow::open_user_management);
 
-    connect(m_ui->settings_core_action, &QAction::triggered, this, [this] { open_settings(static_cast<int>(SettingsTab::Core)); });
     connect(m_ui->settings_cpu_action, &QAction::triggered, this, [this] { open_settings(static_cast<int>(SettingsTab::CPU)); });
     connect(m_ui->settings_gpu_action, &QAction::triggered, this, [this] { open_settings(static_cast<int>(SettingsTab::Graphics)); });
     connect(m_ui->settings_audio_action, &QAction::triggered, this, [this] { open_settings(static_cast<int>(SettingsTab::Audio)); });
@@ -447,6 +470,7 @@ void MainWindow::initialize() {
     connect(m_ui->settings_emulator_action, &QAction::triggered, this, [this] { open_settings(static_cast<int>(SettingsTab::Emulator)); });
     connect(m_ui->settings_gui_action, &QAction::triggered, this, [this] { open_settings(static_cast<int>(SettingsTab::Interface)); });
     connect(m_ui->settings_network_action, &QAction::triggered, this, [this] { open_settings(static_cast<int>(SettingsTab::Network)); });
+    connect(m_ui->settings_advanced_action, &QAction::triggered, this, [this] { open_settings(static_cast<int>(SettingsTab::Advanced)); });
     connect(m_ui->settings_debug_action, &QAction::triggered, this, [this] { open_settings(static_cast<int>(SettingsTab::Debug)); });
 
     connect(m_ui->install_firmware_action, &QAction::triggered,
@@ -457,6 +481,7 @@ void MainWindow::initialize() {
         this, &MainWindow::on_install_zip_triggered);
     connect(m_ui->install_license_action, &QAction::triggered,
         this, &MainWindow::on_install_license_triggered);
+    connect(m_ui->exit_action, &QAction::triggered, this, &QWidget::close);
 
     connect(m_ui->debug_threads_action, &QAction::triggered, this, [this] { open_debug_widget(DebugWidget::Threads); });
     connect(m_ui->debug_mutexes_action, &QAction::triggered, this, [this] { open_debug_widget(DebugWidget::Mutexes); });
@@ -472,6 +497,8 @@ void MainWindow::initialize() {
         this, &MainWindow::on_toolbar_start);
     connect(m_ui->stop_action, &QAction::triggered,
         this, &MainWindow::on_stop_triggered);
+    connect(m_ui->restart_action, &QAction::triggered,
+        this, &MainWindow::restart_running_app);
 
     connect(m_ui->show_apps_list_action, &QAction::triggered, this, [this](bool checked) {
         m_apps_list_widget->setVisible(checked);
@@ -505,6 +532,24 @@ void MainWindow::initialize() {
         m_update_available = available;
         update_update_available_button();
     });
+    m_update_manager->set_skipped_build(emuenv.cfg.skipped_update_build);
+    m_update_manager->set_static_assets_path(emuenv.static_assets_path);
+    connect(m_update_manager, &UpdateManager::skip_build_requested, this, [this](const std::uint32_t build_number) {
+        // With --keep-config the skip only lasts for this session, and other code that saves emuenv.cfg must not persist it
+        if (!emuenv.cfg.overwrite_config)
+            return;
+
+        emuenv.cfg.skipped_update_build = build_number;
+        config::serialize_config(emuenv.cfg, emuenv.cfg.config_path);
+    });
+
+    // Only the options that pick the configuration carry over, the others start one-shot jobs
+    QStringList restart_arguments;
+    if (!emuenv.cfg.config_path.empty() && emuenv.cfg.config_path != emuenv.config_path)
+        restart_arguments << QStringLiteral("--config-location") << gui::utils::to_qt_path(emuenv.cfg.config_path);
+    if (!emuenv.cfg.overwrite_config)
+        restart_arguments << QStringLiteral("--keep-config");
+    m_update_manager->set_restart_arguments(restart_arguments);
     update_update_available_button();
 
     setMinimumSize(350, minimumSizeHint().height());
@@ -793,6 +838,8 @@ void MainWindow::open_settings(int tab_index) {
         connect(m_settings_dialog, &SettingsDialog::storage_path_changed, this, [this] {
             if (m_apps_list_widget)
                 m_apps_list_widget->refresh(true);
+            if (m_save_data_dialog)
+                m_save_data_dialog->reload();
             apply_stylesheet();
         });
         connect(m_settings_dialog, &SettingsDialog::ui_language_request, this, &MainWindow::apply_ui_language);
@@ -921,7 +968,9 @@ std::optional<AppLaunchRequest> MainWindow::boot_game_once(const AppLaunchReques
     if (m_controls_dialog)
         m_controls_dialog->sync_controller_state();
 
-    const bool update_last_time_used = launch_request.reason != AppLaunchReason::LoadExec && !m_live_area_widget;
+    // The live area of this app already counted the launch, one of another app has not
+    const bool live_area_of_app = m_live_area_widget && m_live_area_title_id == launch_request.app_path;
+    const bool update_last_time_used = launch_request.reason != AppLaunchReason::LoadExec && !live_area_of_app;
     if (!m_app_session.begin_launch(launch_request, update_last_time_used)) {
         QMessageBox::critical(this, tr("Error"),
             tr("Could not find app '%1' in apps list.").arg(QString::fromStdString(launch_request.app_path)));
@@ -930,10 +979,13 @@ std::optional<AppLaunchRequest> MainWindow::boot_game_once(const AppLaunchReques
     if (m_theme_manager)
         m_theme_manager->set_vita_theme_bgm_blocked(true);
 
-    bool launch_fullscreen = emuenv.cfg.boot_apps_full_screen;
+    bool launch_fullscreen = emuenv.cfg.boot_apps_full_screen || emuenv.cfg.fullscreen;
     if (m_game_container) {
         launch_fullscreen = m_game_container->visibility() == QWindow::FullScreen;
     }
+
+    if (m_apps_list_widget)
+        m_apps_list_widget->set_size_scan_paused(true);
 
     m_game_window = new GameWindow(emuenv, m_gui_settings, emuenv.backend_renderer, screen());
     m_game_window->setTitle(tr("%1 (%2) | Loading...")
@@ -942,6 +994,8 @@ std::optional<AppLaunchRequest> MainWindow::boot_game_once(const AppLaunchReques
     m_game_window->setIcon(windowIcon());
     if (m_live_area_widget)
         m_game_window->setGeometry(m_live_area_widget->geometry());
+    if (const QSize size = m_gui_settings->get_value(gui::gw_size).toSize(); size.isValid() && m_gui_settings->get_value(gui::gw_rememberSize).toBool())
+        m_game_window->resize(size);
 
     if (m_live_area_widget) {
         m_live_area_widget->removeEventFilter(this);
@@ -967,6 +1021,7 @@ std::optional<AppLaunchRequest> MainWindow::boot_game_once(const AppLaunchReques
     const auto abort_boot = [&](const QString &msg) {
         QMessageBox::critical(this, tr("Error"), msg);
         m_app_session.stop(app::AppSessionStopReason::LaunchFailure);
+        refresh_cheats_dialog();
         if (m_theme_manager)
             m_theme_manager->set_vita_theme_bgm_blocked(false);
 
@@ -975,6 +1030,8 @@ std::optional<AppLaunchRequest> MainWindow::boot_game_once(const AppLaunchReques
             m_game_window = nullptr;
         }
         m_game_container = nullptr;
+        if (m_apps_list_widget)
+            m_apps_list_widget->set_size_scan_paused(false);
     };
 
     if (emuenv.backend_renderer == renderer::Backend::OpenGL) {
@@ -992,6 +1049,7 @@ std::optional<AppLaunchRequest> MainWindow::boot_game_once(const AppLaunchReques
         abort_boot(tr("Failed to initialise the renderer."));
         return {};
     }
+    emuenv.renderer->set_fullscreen(m_game_window->visibility() == QWindow::FullScreen);
 
     m_game_window->setTitle(tr("%1 (%2) | Initializing...")
             .arg(QString::fromStdString(emuenv.current_app_title),
@@ -1010,6 +1068,7 @@ std::optional<AppLaunchRequest> MainWindow::boot_game_once(const AppLaunchReques
         abort_boot(tr("Failed to start game threads."));
         return {};
     }
+    refresh_cheats_dialog();
 
     auto *kb_filter = new CtrlKeyboardFilter(emuenv, m_game_window);
     m_game_window->installEventFilter(kb_filter);
@@ -1029,6 +1088,9 @@ std::optional<AppLaunchRequest> MainWindow::boot_game_once(const AppLaunchReques
 
     connect(m_kb_filter, &CtrlKeyboardFilter::screenshot_requested,
         this, [this]() { take_screenshot(emuenv); });
+
+    connect(m_kb_filter, &CtrlKeyboardFilter::exit_requested,
+        m_game_window, &QWindow::close, Qt::QueuedConnection);
 
     if (auto next_request = take_pending_app_launch_request()) {
         on_game_closed();
@@ -1055,11 +1117,14 @@ void MainWindow::on_game_closed() {
         return;
 
     LOG_INFO("Game closed: {}", emuenv.current_app_title);
+    if (m_gui_settings->get_value(gui::gw_rememberSize).toBool() && m_game_window->visibility() == QWindow::Windowed)
+        m_gui_settings->set_value(gui::gw_size, m_game_window->size());
 
     m_game_window->stop_ui_updates();
     m_app_session.stop(m_is_app_closing
             ? app::AppSessionStopReason::FrontendShutdown
             : app::AppSessionStopReason::UserRequest);
+    refresh_cheats_dialog();
     refresh_controllers(emuenv.ctrl, emuenv);
     if (m_controls_dialog)
         m_controls_dialog->sync_controller_state();
@@ -1068,6 +1133,9 @@ void MainWindow::on_game_closed() {
 
     m_game_window = nullptr;
     m_game_container = nullptr;
+
+    if (m_apps_list_widget)
+        m_apps_list_widget->set_size_scan_paused(false);
 
     if (closed_window)
         delete closed_window;
@@ -1216,9 +1284,11 @@ void MainWindow::show_live_area(const std::string &title_id) {
 }
 
 void MainWindow::on_live_area_play() {
+    // The launch compares the app with the live area's, so the title id stays until the live area is gone
     const auto title_id = m_live_area_title_id;
-    m_live_area_title_id.clear();
     boot_game(title_id);
+    if (!m_live_area_widget)
+        m_live_area_title_id.clear();
 }
 
 void MainWindow::on_live_area_closed() {
@@ -1244,7 +1314,28 @@ void MainWindow::on_live_area_closed() {
     }
 }
 
+void MainWindow::showEvent(QShowEvent *event) {
+    QMainWindow::showEvent(event);
+    if (auto *handle = windowHandle())
+        handle->installEventFilter(this);
+}
+
 bool MainWindow::eventFilter(QObject *watched, QEvent *event) {
+    if (event->type() == QEvent::KeyPress && (watched == windowHandle() || watched == m_live_area_widget)) {
+        const auto *ke = static_cast<QKeyEvent *>(event);
+        const auto *focus = QApplication::focusWidget();
+        const bool typing = watched == windowHandle() && focus && focus->testAttribute(Qt::WA_InputMethodEnabled);
+        const auto key = physical_key_from_qt_event(*ke);
+        if (!ke->isAutoRepeat() && !typing && key != input::PhysicalKeyCode::Unbound
+            && (key == emuenv.cfg.keyboard_gui_exit || key == emuenv.cfg.keyboard_gui_exit_alt)) {
+            if (m_game_container)
+                QMetaObject::invokeMethod(m_game_container, &QWindow::close, Qt::QueuedConnection);
+            else
+                QMetaObject::invokeMethod(this, &QWidget::close, Qt::QueuedConnection);
+            return true;
+        }
+    }
+
     if (watched == m_live_area_widget) {
         if (event->type() == QEvent::Close) {
             event->ignore();
@@ -1297,6 +1388,7 @@ void MainWindow::pump_sdl_events() {
         case SDL_EVENT_FINGER_DOWN:
         case SDL_EVENT_FINGER_MOTION:
         case SDL_EVENT_FINGER_UP:
+        case SDL_EVENT_FINGER_CANCELED:
             handle_touch_event(emuenv.touch, event.tfinger);
             break;
 
@@ -1313,6 +1405,12 @@ void MainWindow::pump_sdl_events() {
         default:
             break;
         }
+    }
+
+    // Stop requested by overlay/ingame
+    if (m_app_session.stop_requested()) {
+        on_game_closed();
+        m_app_session.reset_stop_request();
     }
 }
 
@@ -1344,6 +1442,7 @@ void MainWindow::refresh_emulation_actions() {
 
     m_ui->stop_action->setEnabled(running);
     m_ui->stop_action->setIcon(m_icon_stop);
+    m_ui->restart_action->setEnabled(running);
     m_ui->toolbar_stop->setEnabled(running);
 
     if (running) {
@@ -1380,6 +1479,30 @@ void MainWindow::open_trophy_collection() {
     present_tool_window(m_trophy_dialog);
 }
 
+void MainWindow::open_cheats_for(const std::string &title_id, const QString &app_title) {
+    if (!m_cheats_dialog) {
+        m_cheats_dialog = new CheatsDialog(emuenv, m_gui_settings, this);
+        register_auxiliary_window(m_cheats_dialog);
+    }
+
+    m_cheats_dialog->set_app(title_id, app_title);
+    present_tool_window(m_cheats_dialog);
+}
+
+// Rows address cheats by index, so the dialog must never outlive the table the session loaded.
+void MainWindow::refresh_cheats_dialog() {
+    if (m_cheats_dialog)
+        m_cheats_dialog->reload();
+}
+
+void MainWindow::open_save_data_manager() {
+    if (!m_save_data_dialog) {
+        m_save_data_dialog = new SaveDataManagerDialog(emuenv, m_gui_settings, [this] { return m_game_window != nullptr; });
+        register_auxiliary_window(m_save_data_dialog);
+    }
+    present_tool_window(m_save_data_dialog);
+}
+
 void MainWindow::open_vita_themes() {
     if (!m_vita_themes_dialog) {
         m_vita_themes_dialog = new VitaThemesDialog(m_gui_settings, *m_theme_manager, this);
@@ -1402,6 +1525,8 @@ void MainWindow::open_user_management() {
             this, [this] {
                 if (m_trophy_dialog)
                     m_trophy_dialog->reload();
+                if (m_save_data_dialog)
+                    m_save_data_dialog->reload();
             });
     }
     present_tool_window(m_user_mgmt_dialog);
@@ -1439,6 +1564,10 @@ void MainWindow::setup_toolbar() {
             if (!fs::exists(textures_path))
                 fs::create_directories(textures_path);
             gui::utils::open_dir(textures_path);
+        });
+
+        menu.addAction(tr("Open Log(s) Path"), this, [this] {
+            gui::utils::open_dir(emuenv.log_path);
         });
 
         const auto elfdumps_path = emuenv.log_path / "elfdumps"; // TODO: change elfdumps path to not be log, its ugly
@@ -1659,6 +1788,7 @@ void MainWindow::repaint_toolbar_icons() {
 
     m_ui->toolbar_open->setIcon(icon(QStringLiteral(":/icons/open.png")));
     m_ui->toolbar_refresh->setIcon(icon(QStringLiteral(":/icons/refresh.png")));
+    m_ui->restart_action->setIcon(icon(QStringLiteral(":/icons/refresh.png")));
     m_ui->toolbar_fullscreen->setIcon(m_fullscreen ? m_icon_fullscreen_off : m_icon_fullscreen_on);
     m_ui->toolbar_stop->setIcon(m_icon_stop);
     m_ui->toolbar_config->setIcon(icon(QStringLiteral(":/icons/configure.png")));
@@ -1761,6 +1891,10 @@ void MainWindow::on_context_menu_requested(const QPoint &global_pos, const std::
             });
             present_tool_window(dlg);
         });
+    connect(&menu, &AppsListContextMenu::manage_cheats_requested,
+        this, [this](const app::AppEntry &app) {
+            open_cheats_for(app.title_id, QString::fromStdString(app.title));
+        });
     connect(&menu, &AppsListContextMenu::refresh_requested,
         this, [this] { m_apps_list_widget->refresh(); });
 
@@ -1843,12 +1977,9 @@ void MainWindow::setup_status_bar() {
     });
     sb->addWidget(m_accuracy_button);
 
-    auto get_filter_names = [this]() -> QStringList {
-        if (emuenv.cfg.current_config.backend_renderer == "Vulkan")
-            return { QStringLiteral("Nearest"), QStringLiteral("Bilinear"),
-                QStringLiteral("Bicubic"), QStringLiteral("FXAA"), QStringLiteral("FSR") };
-        else
-            return { QStringLiteral("Bilinear"), QStringLiteral("FXAA") };
+    auto get_filter_names = []() -> QStringList {
+        return { QStringLiteral("Nearest"), QStringLiteral("Bilinear"),
+            QStringLiteral("Bicubic"), QStringLiteral("FXAA"), QStringLiteral("SMAA"), QStringLiteral("FSR") };
     };
 
     auto apply_screen_filter = [this](const std::string &filter) {
@@ -1944,7 +2075,7 @@ void MainWindow::setup_status_bar() {
         layout->setContentsMargins(12, 8, 12, 8);
 
         auto *slider = new QSlider(Qt::Horizontal, container);
-        slider->setRange(0, 100);
+        slider->setRange(0, 200);
         slider->setValue(emuenv.cfg.current_config.audio_volume);
         slider->setMinimumWidth(180);
 
@@ -2008,8 +2139,6 @@ void MainWindow::update_renderer_button() {
 
 void MainWindow::update_accuracy_button() {
     const bool high = emuenv.cfg.current_config.high_accuracy;
-    const bool is_vulkan = emuenv.cfg.current_config.backend_renderer == "Vulkan";
-    m_accuracy_button->setVisible(is_vulkan);
     if (high) {
         m_accuracy_button->setText(tr("HIGH"));
         update_status_button_accent(m_accuracy_button, QStringLiteral("high"));
@@ -2021,10 +2150,8 @@ void MainWindow::update_accuracy_button() {
 
 void MainWindow::update_screen_filter_button() {
     auto &cc = emuenv.cfg.current_config;
-    const QStringList valid = (cc.backend_renderer == "Vulkan")
-        ? QStringList{ QStringLiteral("Nearest"), QStringLiteral("Bilinear"),
-              QStringLiteral("Bicubic"), QStringLiteral("FXAA"), QStringLiteral("FSR") }
-        : QStringList{ QStringLiteral("Bilinear"), QStringLiteral("FXAA") };
+    const QStringList valid{ QStringLiteral("Nearest"), QStringLiteral("Bilinear"),
+        QStringLiteral("Bicubic"), QStringLiteral("FXAA"), QStringLiteral("SMAA"), QStringLiteral("FSR") };
 
     const QString current = QString::fromStdString(cc.screen_filter);
     if (!valid.contains(current)) {

@@ -19,6 +19,7 @@
 
 #include <audio/state.h>
 #include <camera/state.h>
+#include <cheat/functions.h>
 #include <compat/state.h>
 #include <config/settings.h>
 #include <config/state.h>
@@ -33,6 +34,7 @@
 #include <http/state.h>
 #include <ime/state.h>
 #include <io/functions.h>
+#include <kernel/memory.h>
 #include <kernel/state.h>
 #include <lang/state.h>
 #include <mem/functions.h>
@@ -207,11 +209,11 @@ static Config::CurrentConfig get_runtime_current_config_after_save(
         case config::RestartRequiredSetting::GraphicsDevice:
             runtime_current.gpu_idx = previous_current.gpu_idx;
             break;
-#ifdef __ANDROID__
         case config::RestartRequiredSetting::CustomDriver:
+#ifdef __ANDROID__
             runtime_current.custom_driver_name = previous_current.custom_driver_name;
-            break;
 #endif
+            break;
         case config::RestartRequiredSetting::HighAccuracy:
             runtime_current.high_accuracy = previous_current.high_accuracy;
             break;
@@ -226,6 +228,9 @@ static Config::CurrentConfig get_runtime_current_config_after_save(
             break;
         case config::RestartRequiredSetting::ValidationLayer:
             runtime_current.validation_layer = previous_current.validation_layer;
+            break;
+        case config::RestartRequiredSetting::DisableMaskBit:
+            runtime_current.disable_mask_bit = previous_current.disable_mask_bit;
             break;
         }
     }
@@ -245,7 +250,7 @@ void set_current_config(EmuEnvState &emuenv, const std::string &app_path) {
 bool init_paths(Root &root_paths) {
     bool portable = false;
 #ifdef __ANDROID__
-    fs::path internal_storage_path = fs::path(SDL_GetAndroidExternalStoragePath()) / "";
+    fs::path internal_storage_path = fs::path(SDL_GetAndroidExternalStoragePath());
     fs::path vita_storage_path = internal_storage_path / "vita/";
 
     // On Android, static assets are bundled inside the APK and accessed via SDL_IOFromFile.
@@ -255,8 +260,9 @@ bool init_paths(Root &root_paths) {
     root_paths.set_log_path(internal_storage_path);
     root_paths.set_config_path(internal_storage_path);
     root_paths.set_shared_path(internal_storage_path);
-    root_paths.set_cache_path(internal_storage_path / "cache" / "");
-    root_paths.set_patch_path(internal_storage_path / "patch" / "");
+    root_paths.set_cache_path(internal_storage_path / "cache");
+    root_paths.set_patch_path(internal_storage_path / "patch");
+    root_paths.set_cheat_path(internal_storage_path / "cheats");
 #else
     auto sdl_exe_path = SDL_GetBasePath();
     auto exe_path = fs_utils::utf8_to_path(sdl_exe_path);
@@ -264,19 +270,19 @@ bool init_paths(Root &root_paths) {
     root_paths.set_static_assets_path(exe_path);
 
 #ifdef _WIN32
-    auto portable_path = exe_path / "portable" / "";
+    auto portable_path = exe_path / "portable";
 #elif defined(__APPLE__)
     // On Apple platforms, exe_path is "Contents/Resources/" inside the app bundle.
     // An extra parent_path is apparently needed because of the trailing slash.
-    auto portable_path = exe_path.parent_path().parent_path().parent_path().parent_path() / "portable" / "";
+    auto portable_path = exe_path.parent_path().parent_path().parent_path().parent_path() / "portable";
 #elif defined(__linux__) || defined(__FreeBSD__)
     fs::path portable_path = "";
     auto APPIMAGE = getenv("APPIMAGE"); // Used in AppImage
     if (APPIMAGE) {
-        fs::path appimage_path = fs::path(APPIMAGE).remove_filename() / "";
-        portable_path = appimage_path / "portable" / "";
+        fs::path appimage_path = fs::path(APPIMAGE).remove_filename();
+        portable_path = appimage_path / "portable";
     } else {
-        portable_path = exe_path / "portable" / "";
+        portable_path = exe_path / "portable";
     }
 #endif
 
@@ -284,12 +290,13 @@ bool init_paths(Root &root_paths) {
         portable = true;
         // If a portable directory exists, use it for everything else.
         // Note that vita_fs_path should not be the same as the other paths.
-        root_paths.set_vita_fs_path(portable_path / "fs" / "");
+        root_paths.set_vita_fs_path(portable_path / "fs");
         root_paths.set_log_path(portable_path);
         root_paths.set_config_path(portable_path);
         root_paths.set_shared_path(portable_path);
-        root_paths.set_cache_path(portable_path / "cache" / "");
-        root_paths.set_patch_path(portable_path / "patch" / "");
+        root_paths.set_cache_path(portable_path / "cache");
+        root_paths.set_patch_path(portable_path / "patch");
+        root_paths.set_cheat_path(portable_path / "cheats");
     } else {
         // SDL_GetPrefPath is deferred as it creates the directory.
         // When using a portable directory, it is not needed.
@@ -312,7 +319,7 @@ bool init_paths(Root &root_paths) {
         // For backwards compatibility, though, check if ux0 exists first.
         auto existing_ux0 = vita_fs_path / "ux0";
         if (!fs::is_directory(existing_ux0)) {
-            vita_fs_path = vita_fs_path / "fs" / "";
+            vita_fs_path = vita_fs_path / "fs";
         }
 #endif
 
@@ -320,14 +327,15 @@ bool init_paths(Root &root_paths) {
         root_paths.set_log_path(exe_path);
         root_paths.set_config_path(exe_path);
         root_paths.set_shared_path(exe_path);
-        root_paths.set_cache_path(exe_path / "cache" / "");
-        root_paths.set_patch_path(exe_path / "patch" / "");
+        root_paths.set_cache_path(exe_path / "cache");
+        root_paths.set_patch_path(exe_path / "patch");
+        root_paths.set_cheat_path(exe_path / "cheats");
 
 #if defined(__linux__) || defined(__FreeBSD__)
         // XDG Data Dirs.
         char home_path[PATH_MAX] = {};
         auto env_home = getenv("HOME");
-        if (env_home != NULL)
+        if (env_home != nullptr)
             strncpy(home_path, env_home, PATH_MAX - 1);
         else {
             struct passwd *pw = getpwuid(getuid());
@@ -344,21 +352,24 @@ bool init_paths(Root &root_paths) {
         auto APPDIR = getenv("APPDIR"); // Used by AppImage
 
         // Config and game-specific configs
-        if (XDG_CONFIG_HOME != NULL)
-            root_paths.set_config_path(fs::path(XDG_CONFIG_HOME) / app_name / "");
+        if (XDG_CONFIG_HOME != nullptr)
+            root_paths.set_config_path(fs::path(XDG_CONFIG_HOME) / app_name);
         else if (home_path[0] != '\0')
-            root_paths.set_config_path(fs::path(home_path) / ".config" / app_name / "");
+            root_paths.set_config_path(fs::path(home_path) / ".config" / app_name);
 
         // Logs, cache and dumps
-        if (XDG_CACHE_HOME != NULL) {
-            root_paths.set_cache_path(fs::path(XDG_CACHE_HOME) / app_name / "");
-            root_paths.set_log_path(fs::path(XDG_CACHE_HOME) / app_name / "");
+        if (XDG_CACHE_HOME != nullptr) {
+            root_paths.set_cache_path(fs::path(XDG_CACHE_HOME) / app_name);
+            root_paths.set_log_path(fs::path(XDG_CACHE_HOME) / app_name);
         } else if (home_path[0] != '\0') {
-            root_paths.set_cache_path(fs::path(home_path) / ".cache" / app_name / "");
-            root_paths.set_log_path(fs::path(home_path) / ".cache" / app_name / "");
+            root_paths.set_cache_path(fs::path(home_path) / ".cache" / app_name);
+            root_paths.set_log_path(fs::path(home_path) / ".cache" / app_name);
         }
 
         const constexpr char *static_asset_paths[] = {
+#ifdef VITA3K_INSTALL_DATADIR
+            VITA3K_INSTALL_DATADIR,
+#endif
             "/usr/local/share/Vita3K",
             "/usr/share/Vita3K",
             "/app/share/Vita3K",
@@ -380,19 +391,22 @@ bool init_paths(Root &root_paths) {
         if (fs::exists(exe_path / "shaders-builtin"))
             root_paths.set_static_assets_path(exe_path);
 
-        // AppImage root
-        if (APPDIR != NULL && fs::exists(fs::path(APPDIR) / "usr/share/Vita3K"))
+        // AppImage data directory (Anylinux layout, then the legacy layout)
+        if (APPDIR != nullptr && fs::exists(fs::path(APPDIR) / "share/Vita3K"))
+            root_paths.set_static_assets_path(fs::path(APPDIR) / "share/Vita3K");
+        else if (APPDIR != nullptr && fs::exists(fs::path(APPDIR) / "usr/share/Vita3K"))
             root_paths.set_static_assets_path(fs::path(APPDIR) / "usr/share/Vita3K");
 
         // shared path
-        if (XDG_DATA_HOME != NULL)
-            root_paths.set_shared_path(fs::path(XDG_DATA_HOME) / app_name / "");
+        if (XDG_DATA_HOME != nullptr)
+            root_paths.set_shared_path(fs::path(XDG_DATA_HOME) / app_name);
         else if (home_path[0] != '\0')
-            root_paths.set_shared_path(fs::path(home_path) / ".local/share" / app_name / "");
+            root_paths.set_shared_path(fs::path(home_path) / ".local/share" / app_name);
 
         // These default to being in shared path
-        root_paths.set_vita_fs_path(root_paths.get_shared_path() / app_name / "");
-        root_paths.set_patch_path(root_paths.get_shared_path() / "patch" / "");
+        root_paths.set_vita_fs_path(root_paths.get_shared_path() / app_name);
+        root_paths.set_patch_path(root_paths.get_shared_path() / "patch");
+        root_paths.set_cheat_path(root_paths.get_shared_path() / "cheats");
 #endif
     }
 #endif
@@ -403,13 +417,8 @@ bool init_paths(Root &root_paths) {
     fs::create_directories(root_paths.get_log_path() / "shaderlog");
     fs::create_directories(root_paths.get_log_path() / "texturelog");
     fs::create_directories(root_paths.get_patch_path());
+    fs::create_directories(root_paths.get_cheat_path());
 
-    const auto gui_configs_source_path = root_paths.get_static_assets_path() / "data" / "gui-configs";
-    if (fs::is_directory(gui_configs_source_path)) {
-        const auto gui_configs_destination_path = root_paths.get_config_path() / "gui-configs";
-        if (!fs_utils::copy_directory_contents(gui_configs_source_path, gui_configs_destination_path, fs::copy_options::overwrite_existing))
-            LOG_WARN("Failed to copy GUI configs from {} to {}", gui_configs_source_path, gui_configs_destination_path);
-    }
     return portable;
 }
 
@@ -423,6 +432,7 @@ bool init(EmuEnvState &state, Config &cfg, const Root &root_paths) {
     state.shared_path = root_paths.get_shared_path();
     state.static_assets_path = root_paths.get_static_assets_path();
     state.patch_path = root_paths.get_patch_path();
+    state.cheat_path = root_paths.get_cheat_path();
 
     // If configuration does not provide a VitaFS path, use SDL's default
     if (state.cfg.vita_fs_path == root_paths.get_vita_fs_path() || state.cfg.vita_fs_path.empty()) {
@@ -460,6 +470,10 @@ bool init(EmuEnvState &state, Config &cfg, const Root &root_paths) {
 
     state.motion.init();
 
+    if (state.cfg.controller_binds.empty() || state.cfg.controller_binds.size() != 15
+        || state.cfg.controller_axis_binds.empty() || state.cfg.controller_axis_binds.size() != 6)
+        reset_controller_binding(state);
+
     return true;
 }
 
@@ -484,7 +498,7 @@ void shutdown_app_runtime(EmuEnvState &state) {
     state.gxm.deinit();
     state.overlay_manager.reset();
 
-    state.display.deinit();
+    state.display.deinit(state.kernel);
 
     state.netctl.deinit();
 
@@ -535,12 +549,14 @@ void reset_app_state(EmuEnvState &state) {
     state.current_app_title.clear();
     state.self_name.clear();
     state.self_path.clear();
+    state.clear_launch_uri();
     state.main_thread_id = 0;
     state.drop_inputs = false;
     state.missing_nids.clear();
     state.clear_app_launch_request();
 
     state.ctrl.reset_runtime();
+    cheat::unload(state.cheat);
     set_current_config(state, "");
 
 #if USE_DISCORD
@@ -556,6 +572,25 @@ void reset_app_state(EmuEnvState &state) {
     }
 }
 
+// Allocates the timer block. libkernel reads the process time from its one page, 8 pages in. Vita3K
+// leaves the page at zero for now. An app can't allocate this type, so it isn't in the type table.
+static bool alloc_timer_block(EmuEnvState &state) {
+    constexpr SceKernelMemBlockType type = SCE_KERNEL_MEMBLOCK_TYPE_USER_IO_DEVICE_R;
+    constexpr SceUInt32 type_bits = type & (MEMBLOCK_TYPE_MEMORY_ATTR_MASK | MEMBLOCK_TYPE_USER_ACCESS_MASK);
+    constexpr SceUInt32 code = SCE_KERNEL_USER_IO << MEMBLOCK_CODE_PARTITION_INDEX_SHIFT | SCE_PHYMEMPART_NONE << MEMBLOCK_CODE_PHYMEMPART_SHIFT | type_bits;
+    // Most types have 0x02000000 set. What it does isn't known.
+    constexpr SceUInt32 attr = MEMBLOCK_TYPE_ATTR_NO_CLEAR | 0x02000000 | MEMBLOCK_TYPE_ATTR_UNCHECKED | MEMBLOCK_TYPE_ATTR_PADDR_KERNEL;
+    constexpr MemBlockTypeInfo info = { type, code, attr, MiB(16) };
+    constexpr SceSize size = KiB(128);
+    constexpr SceSize extra_low = 8 * GUEST_PAGE_SIZE;
+    const SceKernelAllocMemBlockOptKernel opt = {
+        .attr = SCE_KERNEL_ALLOC_MEMBLOCK_ATTR_HAS_EXTRA_LOW | SCE_KERNEL_ALLOC_MEMBLOCK_ATTR_HAS_EXTRA_HIGH,
+        .extraLow = extra_low,
+        .extraHigh = size - extra_low - GUEST_PAGE_SIZE,
+    };
+    return alloc_block(state.mem, *state.kernel.obj_store.get<SysmemState>(), "SceUserIOTimer", info, size, opt).has_value();
+}
+
 bool late_init(EmuEnvState &state) {
     // note: mem is not initialized yet but that's not an issue
     // the renderer is not using it yet, just storing it for later uses
@@ -564,6 +599,11 @@ bool late_init(EmuEnvState &state) {
     const bool need_page_table = state.renderer->mapping_method == MappingMethod::PageTable || state.renderer->mapping_method == MappingMethod::NativeBuffer;
     if (!init(state.mem, need_page_table)) {
         LOG_ERROR("Failed to initialize memory for emulator state!");
+        return false;
+    }
+    // The timer block is the first block of the app's address space
+    if (!alloc_timer_block(state)) {
+        LOG_ERROR("Failed to allocate the timer block!");
         return false;
     }
 
@@ -596,7 +636,7 @@ void apply_renderer_config(EmuEnvState &emuenv) {
     if (r.support_custom_drivers())
         r.set_turbo_mode(emuenv.cfg.turbo_mode);
 #endif
-    emuenv.display.fps_hack = cc.fps_hack;
+    emuenv.display.vblank_rate = cc.vblank_rate;
 
     if (!emuenv.overlay_manager)
         emuenv.overlay_manager = std::make_unique<overlay::display_manager>();
@@ -689,7 +729,7 @@ void apply_runtime_settings(EmuEnvState &emuenv) {
     if (r.support_custom_drivers())
         r.set_turbo_mode(emuenv.cfg.turbo_mode);
 #endif
-    emuenv.display.fps_hack = cc.fps_hack;
+    emuenv.display.vblank_rate = cc.vblank_rate;
     r.sys_date_format = cc.sys_date_format;
     r.sys_lang = cc.sys_lang;
     r.sys_button = cc.sys_button;

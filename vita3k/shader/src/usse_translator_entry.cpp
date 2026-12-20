@@ -862,7 +862,7 @@ static std::optional<const USSEMatcher<V>> DecodeUSSE(uint64_t instruction) {
 
     const auto matches_instruction = [instruction](const auto &matcher) { return matcher.Matches(instruction); };
 
-    auto iter = std::find_if(table.begin(), table.end(), matches_instruction);
+    auto iter = std::ranges::find_if(table, matches_instruction);
     return iter != table.end() ? std::optional<const USSEMatcher<V>>(*iter) : std::nullopt;
 }
 
@@ -940,9 +940,12 @@ void USSERecompiler::compile_code_node(const usse::USSECodeNode &code) {
 
         // Recompile the instruction, to the current block
         auto decoder = usse::DecodeUSSE<usse::USSETranslatorVisitor>(cur_instr);
-        if (decoder.has_value())
+        if (decoder.has_value()) {
+            const uint32_t disasm_count_before = usse::disasm::disasm_count;
             decoder->call(visitor, cur_instr);
-        else
+            if (usse::disasm::disasm_count == disasm_count_before)
+                LOG_DISASM("{:016x}: error: no disassembly for {}", cur_instr, decoder->GetName());
+        } else
             LOG_DISASM("{:016x}: error: instruction unmatched", cur_instr);
     }
 
@@ -1077,7 +1080,7 @@ void convert_gxp_usse_to_spirv(spv::Builder &b, const SceGxmProgram &program, co
     const uint64_t *secondary_program_start = program.secondary_program_start();
     const uint64_t *secondary_program_end = program.secondary_program_end();
 
-    std::array<std::pair<const std::uint64_t *, std::uint64_t>, (size_t)ShaderPhase::Max> shader_code;
+    std::array<std::pair<const std::uint64_t *, std::uint64_t>, static_cast<size_t>(ShaderPhase::Max)> shader_code;
 
     // Collect instructions of Pixel (primary) phase
     shader_code[static_cast<size_t>(ShaderPhase::Pixel)] = std::make_pair(primary_program, primary_program_instr_count);
@@ -1091,6 +1094,8 @@ void convert_gxp_usse_to_spirv(spv::Builder &b, const SceGxmProgram &program, co
     // Decode and recompile
     // TODO: Reuse this
     usse::USSERecompiler recomp(b, program, features, parameters, utils, end_hook_func, queries, render_info_id);
+    // Native depth writes reuse this output and override its initialized value.
+    recomp.visitor.frag_depth_id = parameters.default_frag_depth_id;
 
     for (uint32_t phase = 0; phase < static_cast<uint32_t>(ShaderPhase::Max); ++phase) {
         const auto cur_phase_code = shader_code[phase];
@@ -1106,6 +1111,8 @@ void convert_gxp_usse_to_spirv(spv::Builder &b, const SceGxmProgram &program, co
             b.createFunctionCall(recomp.compile_program_function(), {});
         }
     }
+
+    recomp.visitor.finalize_surface_filters();
 
     // We reach the end
     // Call end hook. If it's discard, this is not even called, so no worry

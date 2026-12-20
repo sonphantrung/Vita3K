@@ -15,6 +15,10 @@
 // with this program; if not, write to the Free Software Foundation, Inc.,
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
+#include <chrono>
+#include <cstdint>
+#include <future>
+#include <memory>
 #include <renderer/functions.h>
 #include <renderer/state.h>
 #include <renderer/types.h>
@@ -34,6 +38,37 @@
 #include <util/log.h>
 
 namespace renderer {
+
+// The higher on this list the higher the priority of input
+constexpr auto overlay_input_priorities = std::to_array<std::string_view>({
+    "pause_overlay",
+    "common_dialog",
+});
+
+constexpr static int get_overlay_input_priority(std::string_view key) {
+    for (size_t i = 0; i < overlay_input_priorities.size(); ++i) {
+        if (overlay_input_priorities[i] == key)
+            return static_cast<uint32_t>(i);
+    }
+    assert(false && "Overlay input priority not found");
+    return UINT32_MAX; // Not found
+}
+
+DisplayRect State::display_rect(const float aspect, const uint32_t width, const uint32_t height) const {
+    if (height == 0)
+        return {};
+    const float w = static_cast<float>(width);
+    const float h = static_cast<float>(height);
+    const bool pixel_perfect = fullscreen_hd_res_pixel_perfect && fullscreen
+        && !(width % DEFAULT_RES_WIDTH) && !(height % (DEFAULT_RES_HEIGHT - 4));
+    if (stretch_the_display_area && !pixel_perfect)
+        return { 0.0f, 0.0f, w, h };
+    // A wide window, the frame fills the height
+    if (w / h > aspect && !pixel_perfect)
+        return { (w - h * aspect) / 2.0f, 0.0f, h * aspect, h };
+    // A tall window, the frame fills the width
+    return { 0.0f, (h - w / aspect) / 2.0f, w, w / aspect };
+}
 
 void State::update_overlays() {
     if (!overlay_manager)
@@ -60,38 +95,60 @@ void State::update_overlays() {
         }
     }
 
+    // Performance overlay
     {
-        const bool is_paused = paused.load(std::memory_order_relaxed);
-        overlay_manager->set_paused(is_paused);
-        if (is_paused) {
-            if (!overlay_manager->get<overlay::pause_overlay>())
-                overlay_manager->create<overlay::pause_overlay>();
+        if (perf_overlay.enabled && perf_overlay.has_data) {
+            auto perf = overlay_manager->get<overlay::perf_overlay>();
+            if (!perf)
+                perf = overlay_manager->create<overlay::perf_overlay>();
+
+            perf->set_position(static_cast<overlay::screen_quadrant>(perf_overlay.position));
+            perf->set_detail_level(static_cast<overlay::perf_detail_level>(perf_overlay.detail));
+            perf->set_fps_data(perf_overlay.fps, perf_overlay.avg_fps, perf_overlay.min_fps,
+                perf_overlay.max_fps, perf_overlay.ms_per_frame,
+                perf_overlay.fps_values.data(), perf_overlay.fps_values_count,
+                perf_overlay.current_fps_offset);
         } else {
-            if (overlay_manager->get<overlay::pause_overlay>())
-                overlay_manager->remove<overlay::pause_overlay>();
+            auto perf = overlay_manager->get<overlay::perf_overlay>();
+            if (perf)
+                overlay_manager->remove<overlay::perf_overlay>();
         }
     }
 
-    if (perf_overlay.enabled && perf_overlay.fps > 0) {
-        auto perf = overlay_manager->get<overlay::perf_overlay>();
-        if (!perf)
-            perf = overlay_manager->create<overlay::perf_overlay>();
+    // Pause overlay
+    const bool is_paused = paused.load(std::memory_order_relaxed);
+    overlay_manager->set_paused(is_paused);
+    if (is_paused) {
+        bool just_created = false;
+        auto pause_overlay = overlay_manager->get<overlay::pause_overlay>();
+        if (!pause_overlay) {
+            if (!app_session_controller.has_value()) {
+                LOG_ERROR_ONCE("Pause overlay requested while app session controller is unavailable.");
+                return;
+            }
 
-        perf->set_position(static_cast<overlay::screen_quadrant>(perf_overlay.position));
-        perf->set_detail_level(static_cast<overlay::perf_detail_level>(perf_overlay.detail));
-        perf->set_fps_data(perf_overlay.fps, perf_overlay.avg_fps, perf_overlay.min_fps,
-            perf_overlay.max_fps, perf_overlay.ms_per_frame,
-            perf_overlay.fps_values.data(), perf_overlay.fps_values_count,
-            perf_overlay.current_fps_offset);
+            auto &session_controller = app_session_controller.value().get();
+            pause_overlay = overlay_manager->create<overlay::pause_overlay>(session_controller);
+            just_created = true;
+        }
+        if (pause_overlay->poll_dialog(*common_dialog, sys_date_format, sys_button)) {
+            if ((just_created || pause_overlay->input_loop_exited())) {
+                pause_overlay->reset_input_loop();
+                constexpr auto priority = get_overlay_input_priority("pause_overlay");
+                overlay_manager->attach_thread_input("pause_overlay", pause_overlay, priority);
+            }
+        }
     } else {
-        auto perf = overlay_manager->get<overlay::perf_overlay>();
-        if (perf)
-            overlay_manager->remove<overlay::perf_overlay>();
+        auto pause_overlay = overlay_manager->get<overlay::pause_overlay>();
+        if (pause_overlay) {
+            overlay_manager->remove<overlay::pause_overlay>();
+        }
     }
 
-    if (common_dialog) {
+    // Common dialog
+    if (!is_paused) {
         auto dlg = overlay_manager->get<overlay::common_dialog_overlay>();
-        if (common_dialog->type != NO_DIALOG && common_dialog->status == SCE_COMMON_DIALOG_STATUS_RUNNING) {
+        if (common_dialog && common_dialog->type != NO_DIALOG && common_dialog->status == SCE_COMMON_DIALOG_STATUS_RUNNING) {
             bool just_created = false;
             if (!dlg) {
                 dlg = overlay_manager->create<overlay::common_dialog_overlay>();
@@ -99,14 +156,16 @@ void State::update_overlays() {
             }
             if (dlg->poll_dialog(*common_dialog, sys_date_format, sys_button)
                 && common_dialog->type != TROPHY_SETUP_DIALOG) {
-                if (just_created || dlg->input_loop_exited()) {
+                if ((just_created || dlg->input_loop_exited())) {
                     dlg->reset_input_loop();
-                    overlay_manager->attach_thread_input("common_dialog", dlg);
+                    constexpr auto priority = get_overlay_input_priority("common_dialog");
+                    overlay_manager->attach_thread_input("common_dialog", dlg, priority);
                 }
             }
         } else {
-            if (dlg)
+            if (dlg) {
                 overlay_manager->remove<overlay::common_dialog_overlay>();
+            }
         }
     }
 }
@@ -211,8 +270,8 @@ void set_vertex_stream(State &state, Context *ctx, const std::size_t index, cons
     renderer::add_state_set_command(ctx, renderer::GXMState::VertexStream, stream, index, data_len);
 }
 
-void draw(State &state, Context *ctx, SceGxmPrimitiveType prim_type, SceGxmIndexFormat index_type, Ptr<const void> index_data, const std::uint32_t index_count, const std::uint32_t instance_count) {
-    renderer::add_command(ctx, renderer::CommandOpcode::Draw, nullptr, prim_type, index_type, index_data, index_count, instance_count);
+void draw(State &state, Context *ctx, SceGxmPrimitiveType prim_type, SceGxmIndexFormat index_type, Ptr<const void> index_data, const std::uint32_t index_count, const std::uint32_t instance_count, const std::int32_t base_vertex) {
+    renderer::add_command(ctx, renderer::CommandOpcode::Draw, nullptr, prim_type, index_type, index_data, index_count, instance_count, base_vertex);
 }
 
 void transfer_copy(State &state, uint32_t colorKeyValue, uint32_t colorKeyMask, SceGxmTransferColorKeyMode colorKeyMode, const SceGxmTransferImage *images, SceGxmTransferType srcType, SceGxmTransferType destType) {
@@ -229,6 +288,52 @@ void transfer_fill(State &state, uint32_t fillColor, const SceGxmTransferImage *
 
 void sync_surface_data(State &state, Context *ctx, const SceGxmNotification vertex_notification, const SceGxmNotification fragment_notification) {
     renderer::add_command(ctx, renderer::CommandOpcode::SyncSurfaceData, nullptr, vertex_notification, fragment_notification);
+}
+
+static thread_local bool renderer_thread = false;
+
+void mark_renderer_thread() {
+    renderer_thread = true;
+}
+
+bool is_renderer_thread() {
+    return renderer_thread;
+}
+
+static thread_local int cpu_read_sync_suppressed = 0;
+
+NoCpuReadSync::NoCpuReadSync() {
+    ++cpu_read_sync_suppressed;
+}
+
+NoCpuReadSync::~NoCpuReadSync() {
+    --cpu_read_sync_suppressed;
+}
+
+void sync_surface_for_cpu_read(State &state, Address address) {
+    if (is_renderer_thread() || cpu_read_sync_suppressed > 0 || state.current_backend != Backend::Vulkan
+        || !state.features.enable_memory_mapping || state.disable_surface_sync || state.render_abort.load(std::memory_order_relaxed))
+        return;
+
+    // The command and the callback it pushes share the promise, so it outlives this call when it stops
+    // waiting because of an abort. The command owns the holder, which only exists to pass the pointer, once
+    // it is submitted: its handler frees it, or destroy_command_payload if it is never handled.
+    auto promise = std::make_shared<std::promise<void>>();
+    std::future<void> done = promise->get_future();
+    auto *holder = new std::shared_ptr<std::promise<void>>(promise);
+    const int result = renderer::send_single_command(state, nullptr, renderer::CommandOpcode::SyncSurfaceForCpuRead, true, address, holder);
+    if (result < 0) {
+        // Only a command that wasn't submitted still belongs to this call
+        if (result == CommandErrorArgumentsTooLarge)
+            delete holder;
+        return;
+    }
+
+    // The command only starts the sync, which ends when the wait thread gets to the callback it pushed
+    while (done.wait_for(std::chrono::milliseconds(100)) != std::future_status::ready) {
+        if (state.render_abort.load(std::memory_order_relaxed))
+            return;
+    }
 }
 
 bool create_context(State &state, std::unique_ptr<Context> &context) {
@@ -279,11 +384,8 @@ void destroy_render_target_during_shutdown(State &state, std::unique_ptr<RenderT
     rt.reset();
 }
 
-void set_uniform_buffer(State &state, Context *ctx, const bool is_vertex_uniform, const int block_number, const std::uint16_t block_size, const Ptr<const void> buffer) {
-    // Calculate the number of bytes
-    std::uint32_t bytes_to_copy_and_pad = ((block_size + 15) / 16) * 16;
-
-    renderer::add_state_set_command(ctx, renderer::GXMState::UniformBuffer, buffer, is_vertex_uniform, block_number, bytes_to_copy_and_pad);
+void set_uniform_buffer(State &state, Context *ctx, const bool is_vertex_uniform, const int block_number, const std::uint32_t block_size, const Ptr<const void> buffer) {
+    renderer::add_state_set_command(ctx, renderer::GXMState::UniformBuffer, buffer, is_vertex_uniform, block_number, block_size);
 }
 
 void set_visibility_buffer(State &state, Context *ctx, Ptr<uint32_t> visibility_address, uint32_t visibility_stride) {

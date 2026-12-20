@@ -123,7 +123,7 @@ static void write_nonpdrm_license(const SceNpDrmLicense &old_license, const uint
     memcpy(lic.key, klicensee, sizeof(lic.key));
 
     fs::create_directories(work_bin_path.parent_path());
-    fs::ofstream out(work_bin_path, std::ios::binary);
+    std::ofstream out(work_bin_path, std::ios::binary);
     out.write(reinterpret_cast<const char *>(&lic), sizeof(lic));
 }
 
@@ -131,7 +131,7 @@ bool install_vci(const fs::path &vci_path, EmuEnvState &emuenv, const std::funct
     const auto progress = [&](float v) { if (progress_callback) progress_callback(v); };
 
     // 1) Open the .vci image
-    fs::ifstream img(vci_path, std::ios::binary);
+    std::ifstream img(vci_path, std::ios::binary);
     if (!img) {
         LOG_CRITICAL("Failed to open VCI file: {}", fs_utils::path_to_utf8(vci_path));
         return false;
@@ -165,7 +165,7 @@ bool install_vci(const fs::path &vci_path, EmuEnvState &emuenv, const std::funct
     fs::create_directories(staging);
     const auto gro_img = staging / "gro0.img"; // substr(0,3) -> "gro" output dir
     {
-        fs::ofstream o(gro_img, std::ios::binary);
+        std::ofstream o(gro_img, std::ios::binary);
         img.seekg(VCI_HEADER_SIZE + gro_off, std::ios::beg);
         std::vector<char> buf(1 << 20);
         uint64_t copied = 0;
@@ -219,15 +219,31 @@ bool install_vci(const fs::path &vci_path, EmuEnvState &emuenv, const std::funct
         return false;
     }
     vfs::FileBuffer param;
-    fs_utils::read_data(param_sfo, param);
-    sfo::get_param_info(emuenv.app_info, param, emuenv.cfg.sys_lang);
+    if (!fs_utils::read_data(param_sfo, param)) {
+        LOG_ERROR("VCI: failed to read param.sfo at {}", fs_utils::path_to_utf8(param_sfo));
+        fs::remove_all(staging);
+        return false;
+    }
+
+    if (!sfo::get_param_info(emuenv.app_info, param, emuenv.cfg.sys_lang) || emuenv.app_info.app_title_id.empty()) {
+        LOG_ERROR("VCI: param.sfo at {} is invalid or has no title ID", fs_utils::path_to_utf8(param_sfo));
+        fs::remove_all(staging);
+        return false;
+    }
     LOG_INFO("Found {} [{}], category: {}, content id: {}", emuenv.app_info.app_title, emuenv.app_info.app_title_id, emuenv.app_info.app_category, emuenv.app_info.app_content_id);
 
     // 8) Choose the ux0 destination (a cart image is always a full app)
     auto path{ emuenv.vita_fs_path / "ux0" };
     path /= fs::path("app") / emuenv.app_info.app_title_id;
-    if (fs::exists(path))
-        fs::remove_all(path);
+    if (fs::exists(path)) {
+        std::error_code error;
+        fs_utils::remove_tree(path, error);
+        if (error) {
+            LOG_ERROR("VCI: failed to remove {}: {}", path, error.message());
+            fs::remove_all(staging);
+            return false;
+        }
+    }
     emuenv.app_info.app_title += " (App)";
 
     // 9) Read the on-card RIF: gro0:/license/app/<title_id>/<*.rif>
@@ -237,7 +253,7 @@ bool install_vci(const fs::path &vci_path, EmuEnvState &emuenv, const std::funct
     if (fs::is_directory(lic_dir)) {
         for (const auto &e : fs::directory_iterator(lic_dir)) {
             if (e.is_regular_file()) {
-                fs::ifstream lf(e.path(), std::ios::binary);
+                std::ifstream lf(e.path(), std::ios::binary);
                 lf.read(reinterpret_cast<char *>(&card_license), sizeof(card_license));
                 have_license = lf.gcount() == sizeof(card_license);
                 if (have_license)
@@ -274,7 +290,9 @@ bool install_vci(const fs::path &vci_path, EmuEnvState &emuenv, const std::funct
     const auto decrypt_progress = [&](float frac) { progress(60.f + frac * 40.f); };
     if (!decrypt_install_nonpdrm(emuenv, drmlicpath, path, decrypt_progress)) {
         LOG_ERROR("VCI: failed to decrypt {} [{}]", emuenv.app_info.app_title, emuenv.app_info.app_title_id);
-        fs::remove_all(path);
+        std::error_code error;
+        fs_utils::remove_tree(path, error);
+        LOG_WARN_IF(error, "Failed to remove {}: {}", path, error.message());
         fs::remove_all(staging);
         return false;
     }

@@ -17,37 +17,10 @@
 
 #pragma once
 
+#include <kernel/memory.h>
 #include <kernel/types.h>
 #include <module/module.h>
 
-struct SceKernelAllocMemBlockKernelOpt {
-    SceSize size;
-    SceUInt32 field_4;
-    SceUInt32 attr;
-    SceUInt32 field_C; // vbase when attr & 0x1
-    SceUInt32 paddr;
-    SceSize alignment;
-    SceUInt32 extraLow;
-    SceUInt32 extraHigh;
-    SceUInt32 mirror_blockid;
-    SceUID pid;
-    uint32_t *paddr_list;
-    SceUInt32 field_2C;
-    SceUInt32 field_30;
-    SceUInt32 field_34;
-    SceUInt32 field_38;
-    SceUInt32 field_3C;
-    SceUInt32 field_40;
-    SceUInt32 field_44;
-    SceUInt32 field_48;
-    SceUInt32 field_4C;
-    SceUInt32 field_50;
-    SceUInt32 field_54;
-};
-
-constexpr SceUInt32 SCE_KERNEL_ALLOC_MEMBLOCK_ATTR_HAS_VBASE = 0x1;
-constexpr SceUInt32 SCE_KERNEL_ALLOC_MEMBLOCK_ATTR_HAS_ALIGNMENT = 4;
-
-DECL_EXPORT(SceUID, ksceKernelAllocMemBlock, const char *name, SceKernelMemBlockType type, SceSize size, SceKernelAllocMemBlockKernelOpt *opt);
+DECL_EXPORT(SceUID, ksceKernelAllocMemBlock, const char *name, SceKernelMemBlockType type, SceSize size, SceKernelAllocMemBlockOptKernel *opt);
 DECL_EXPORT(int, ksceKernelGetMemBlockBase, SceUID uid, Ptr<void> *basep);
 DECL_EXPORT(int, ksceKernelFreeMemBlock, SceUID uid);

@@ -36,7 +36,7 @@ AboutDialog::AboutDialog(EmuEnvState &emuenv, QWidget *parent)
 
     m_ui->close_button->setDefault(true);
     m_ui->icon_label->setPixmap(
-        QPixmap(":/Vita3K.png").scaled(128, 128, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+        QPixmap(":/org.vita3k.vita3k.svg").scaled(128, 128, Qt::KeepAspectRatio, Qt::SmoothTransformation));
 
     m_ui->description_label->setTextFormat(Qt::RichText);
     m_ui->description_label->setTextInteractionFlags(Qt::TextBrowserInteraction);
@@ -53,7 +53,7 @@ AboutDialog::AboutDialog(EmuEnvState &emuenv, QWidget *parent)
     m_ui->description_label->setText(tr(
         "Vita3K is the world's first functional PS Vita\u2122/PS TV\u2122 emulator, "
         "open-source and written in C++ for Windows, Linux, macOS, and Android.\n"
-        "Visit our website at <a href=\"https://vita3k.org/quickstart.html\">vita3k.org</a> for more info. "
+        "Visit our website at <a href=\"https://vita3k.org/quickstart\">vita3k.org</a> for more info. "
         "If you're interested in contributing, check out our <a href=\"https://github.com/Vita3K/Vita3K\">GitHub</a>. "
         "If you want to support us, you can donate via <a href=\"https://ko-fi.com/vita3k\">Ko-fi</a>."));
 

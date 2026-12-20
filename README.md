@@ -16,8 +16,8 @@ Vita3K is an experimental PlayStation Vita emulator for Windows, Linux, macOS an
 
 The emulator currently runs most homebrew programs and commercial games.
 
-- [Homebrew compatibility page](https://vita3k.org/compatibility-homebrew.html)
-- [Commercial compatibility page](https://vita3k.org/compatibility.html)
+- [Homebrew compatibility page](https://github.com/Vita3K/homebrew-compatibility)
+- [Commercial compatibility page](https://vita3k.org/compatibility)
 
 ## Gallery
 
@@ -50,6 +50,7 @@ You can download the latest builds from [here](https://github.com/Vita3K/Vita3K/
     * [vita3k-git](https://aur.archlinux.org/packages/vita3k-git)<sup><small>AUR</small></sup>
   * Requirements:
     * xdg-desktop-portal
+    * OpenGL or Vulkan runtime libraries
 * Android
     * [Adreno drivers](https://github.com/K11MCH1/AdrenoToolsDrivers/releases/)
 * Others

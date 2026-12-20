@@ -23,7 +23,7 @@
 #include <../SceKernelModulemgr/SceModulemgr.h>
 #include <../SceKernelThreadMgr/SceThreadmgr.h>
 
-#include <cpu/functions.h>
+#include <cpu/state.h>
 #include <dlmalloc.h>
 #include <io/functions.h>
 #include <kernel/state.h>
@@ -34,13 +34,16 @@
 #include <io/io.h>
 #include <io/types.h>
 #include <kernel/types.h>
-#include <rtc/rtc.h>
-#include <util/lock_and_find.h>
+#include <mem/functions.h>
 #include <util/log.h>
 #include <util/tracy.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
+#include <span>
+#include <type_traits>
 
 enum class TimerFlags : uint32_t {
     FIFO_THREAD = 0x00000000,
@@ -55,11 +58,12 @@ enum class TimerFlags : uint32_t {
 
 TRACY_MODULE_NAME(SceLibKernel);
 
-inline static uint64_t get_current_time() {
-    return std::chrono::duration_cast<std::chrono::microseconds>(
-        std::chrono::high_resolution_clock::now().time_since_epoch())
-        .count();
-}
+// The return address and a padding word that keeps SP 8 byte aligned, which a wait wrapper that
+// only forwards to its syscall pushes first. They stay on the caller's stack while the call lasts,
+// so the callbacks it runs start below them.
+constexpr size_t FORWARD_FRAME_SIZE = 8;
+// The bytes of the option block the wait syscalls read
+constexpr size_t WAIT_BLOCK_SIZE = 0x10;
 
 VAR_EXPORT(__sce_libcparam) {
     // This variable almost newer used. So I return something that looks good, but not exacly correct.
@@ -68,8 +72,13 @@ VAR_EXPORT(__sce_libcparam) {
 
 VAR_EXPORT(__stack_chk_guard) {
     auto ptr = Ptr<uint32_t>(alloc(emuenv.mem, 4, "__stack_chk_guard"));
-    // Can be any random value
-    *ptr.get(emuenv.mem) = 0x0DEADBEE;
+    *ptr.get(emuenv.mem) = KernelState::STACK_CHECK_GUARD;
+    return ptr.address();
+}
+
+VAR_EXPORT(SceKernelStackChkGuard) {
+    auto ptr = Ptr<uint32_t>(alloc(emuenv.mem, 4, "SceKernelStackChkGuard"));
+    *ptr.get(emuenv.mem) = KernelState::STACK_CHECK_GUARD;
     return ptr.address();
 }
 
@@ -89,8 +98,8 @@ EXPORT(int, __stack_chk_fail) {
     TRACY_FUNC(__stack_chk_fail);
     LOG_CRITICAL("Stack corruption on TID: {}", thread_id);
 
-    const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
-    auto ctx = save_context(*thread->cpu);
+    const ThreadStateRef thread = emuenv.kernel.get_thread(thread_id);
+    auto ctx = thread->cpu->get_context();
     LOG_ERROR("{}", ctx.description());
 
     assert(false); // if this triggers then something is seriously wrong somewhere else
@@ -98,15 +107,15 @@ EXPORT(int, __stack_chk_fail) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, _sceKernelCreateLwMutex, Ptr<SceKernelLwMutexWork> workarea, const char *name, unsigned int attr, int init_count, Ptr<SceKernelLwMutexOptParam> opt_param) {
+EXPORT(int, _sceKernelCreateLwMutex, Ptr<SceKernelLwMutexWork> workarea, Ptr<const char> name, unsigned int attr, int init_count, Ptr<SceKernelLwMutexOptParam> opt_param) {
     TRACY_FUNC(_sceKernelCreateLwMutex, workarea, name, attr, init_count, opt_param);
-    const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
+    const ThreadStateRef thread = emuenv.kernel.get_thread(thread_id);
 
-    Ptr<SceKernelCreateLwMutex_opt> options = Ptr<SceKernelCreateLwMutex_opt>(stack_alloc(*thread->cpu, sizeof(SceKernelCreateLwMutex_opt)));
+    Ptr<SceKernelCreateLwMutex_opt> options = Ptr<SceKernelCreateLwMutex_opt>(thread->cpu->stack_alloc(sizeof(SceKernelCreateLwMutex_opt)));
     options.get(emuenv.mem)->init_count = init_count;
     options.get(emuenv.mem)->opt_param = opt_param;
     int res = CALL_EXPORT(__sceKernelCreateLwMutex, workarea, name, attr, options);
-    stack_free(*thread->cpu, sizeof(SceKernelCreateLwMutex_opt));
+    thread->cpu->stack_free(sizeof(SceKernelCreateLwMutex_opt));
     return res;
 }
 
@@ -115,9 +124,45 @@ EXPORT(int, sceClibAbort) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, sceClibDprintf) {
-    TRACY_FUNC(sceClibDprintf);
-    return UNIMPLEMENTED();
+// The formatted text of a print to a descriptor, written in pieces of up to 1024 bytes
+struct DescriptorOutput {
+    const IOState &io;
+    SceUID fd;
+    const char *export_name;
+    SceSize count;
+    std::array<char, 1024> data;
+};
+
+// Writes the first size buffered bytes, a negative descriptor writes nothing
+static void write_output(DescriptorOutput &output, SceSize size) {
+    if (output.fd >= 0)
+        write_file(output.fd, output.data.data(), size, output.io, output.export_name);
+}
+
+// A full buffer is written when the next character comes, so the NUL the formatter puts last is never written
+static void put_output(char character, void *buffer, size_t, size_t) {
+    DescriptorOutput &output = *static_cast<DescriptorOutput *>(buffer);
+    if (output.count == output.data.size()) {
+        write_output(output, output.count);
+        output.count = 0;
+    }
+    output.data[output.count++] = character;
+}
+
+// Formats to fd and returns the length of the text, whatever the writes give
+static int print_to_descriptor(EmuEnvState &emuenv, SceUID thread_id, const char *export_name, SceUID fd, const char *fmt, module::vargs &args) {
+    const ThreadStateRef thread = emuenv.kernel.get_thread(thread_id);
+    DescriptorOutput output{ emuenv.io, fd, export_name, 0, {} };
+    const int result = utils::_vsnprintf(put_output, reinterpret_cast<char *>(&output), SIZE_MAX, fmt, *thread->cpu, emuenv.mem, args);
+    // The last buffered character is the NUL
+    if (output.count > 1)
+        write_output(output, output.count - 1);
+    return result;
+}
+
+EXPORT(int, sceClibDprintf, SceUID fd, const char *fmt, module::vargs args) {
+    TRACY_FUNC(sceClibDprintf, fd, fmt);
+    return print_to_descriptor(emuenv, thread_id, export_name, fd, fmt, args);
 }
 
 EXPORT(int, sceClibLookCtypeTable, uint32_t param1) {
@@ -139,14 +184,58 @@ EXPORT(int, sceClibLookCtypeTable, uint32_t param1) {
     }
 }
 
-EXPORT(int, sceClibMemchr) {
-    TRACY_FUNC(sceClibMemchr);
-    return UNIMPLEMENTED();
+EXPORT(Ptr<void>, sceClibMemchr, Ptr<const void> src, int ch, SceSize len) {
+    TRACY_FUNC(sceClibMemchr, src, ch, len);
+    const auto data = src.cast<const uint8_t>().get(emuenv.mem);
+    const auto res = static_cast<const uint8_t *>(memchr(data, ch, len));
+    return res ? Ptr<void>(src.address() + static_cast<Address>(res - data)) : Ptr<void>();
 }
 
-EXPORT(int, sceClibMemcmp, const void *s1, const void *s2, SceSize len) {
+// Compares whole words when both pointers are 4 byte aligned and len is 4 or more, else bytes.
+// A differing whole word gives -1 or 1, a differing last word with fewer bytes left gives the
+// difference of those bytes read as one big endian number.
+EXPORT(int, sceClibMemcmp, Ptr<const uint8_t> s1, Ptr<const uint8_t> s2, SceSize len) {
     TRACY_FUNC(sceClibMemcmp, s1, s2, len);
-    return memcmp(s1, s2, len);
+    if (s1 == s2)
+        return 0;
+    // The first differing byte, one run of host memory of both sides at a time. Each side's run is
+    // looked up again only where it ends.
+    SceSize pos = 0;
+    SceSize a_end = 0;
+    SceSize b_end = 0;
+    while (pos < len) {
+        if (pos == a_end)
+            a_end = pos + host_run_len(emuenv.mem, s1.address() + pos, len - pos);
+        if (pos == b_end)
+            b_end = pos + host_run_len(emuenv.mem, s2.address() + pos, len - pos);
+        const uint32_t run = std::min(a_end, b_end) - pos;
+        const std::span a(Ptr<const uint8_t>(s1.address() + pos).get(emuenv.mem), run);
+        const std::span b(Ptr<const uint8_t>(s2.address() + pos).get(emuenv.mem), run);
+        const uint32_t same = std::ranges::mismatch(a, b).in1 - a.begin();
+        pos += same;
+        if (same != run)
+            break;
+    }
+    if (pos == len)
+        return 0;
+    const uint8_t a = *Ptr<const uint8_t>(s1.address() + pos).get(emuenv.mem);
+    const uint8_t b = *Ptr<const uint8_t>(s2.address() + pos).get(emuenv.mem);
+    if (len < 4 || ((s1.address() | s2.address()) & 3))
+        return a - b;
+    // The first differing byte decides a whole word, which is read big endian
+    const SceSize word = pos & ~3u;
+    if (len - word >= 4)
+        return a < b ? -1 : 1;
+    // An aligned word is in one page, so its bytes before len are too
+    const uint8_t *a_word = Ptr<const uint8_t>(s1.address() + word).get(emuenv.mem);
+    const uint8_t *b_word = Ptr<const uint8_t>(s2.address() + word).get(emuenv.mem);
+    uint32_t a_value = 0;
+    uint32_t b_value = 0;
+    for (SceSize i = 0; i < len - word; i++) {
+        a_value = a_value << 8 | a_word[i];
+        b_value = b_value << 8 | b_word[i];
+    }
+    return static_cast<int>(a_value - b_value);
 }
 
 EXPORT(int, sceClibMemcmpConstTime) {
@@ -183,7 +272,7 @@ EXPORT(Ptr<void>, sceClibMemcpy_safe, Ptr<void> dst, const Ptr<void> src, SceSiz
         CALL_EXPORT(sceClibMemcpy, dst, src.get(emuenv.mem), len);
         return dst;
     }
-    const auto diff = std::abs((int)(src.address() - dst.address()));
+    const auto diff = std::abs(static_cast<int>(src.address() - dst.address()));
     if (len > diff) {
         LOG_ERROR("sceClibMemcpy({},{},{}) src/dst overlap", log_hex_full(src.address()), log_hex_full(dst.address()), len);
         assert(false);
@@ -267,9 +356,12 @@ EXPORT(int, sceClibMspaceMallocStatsFast) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, sceClibMspaceMallocUsableSize) {
-    TRACY_FUNC(sceClibMspaceMallocUsableSize);
-    return UNIMPLEMENTED();
+EXPORT(SceSize, sceClibMspaceMallocUsableSize, Ptr<void> pointer) {
+    TRACY_FUNC(sceClibMspaceMallocUsableSize, pointer);
+    const std::lock_guard<std::mutex> guard(emuenv.kernel.mutex);
+    if (!pointer)
+        return 0;
+    return static_cast<SceSize>(mspace_usable_size(pointer.get(emuenv.mem)));
 }
 
 EXPORT(Ptr<void>, sceClibMspaceMemalign, Ptr<void> space, uint32_t alignment, uint32_t size) {
@@ -297,7 +389,7 @@ EXPORT(int, sceClibPrintf, const char *fmt, module::vargs args) {
     TRACY_FUNC(sceClibPrintf, fmt);
     std::vector<char> buffer(KiB(1));
 
-    const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
+    const ThreadStateRef thread = emuenv.kernel.get_thread(thread_id);
 
     if (!thread) {
         return SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID;
@@ -316,15 +408,16 @@ EXPORT(int, sceClibPrintf, const char *fmt, module::vargs args) {
 
 EXPORT(int, sceClibSnprintf, char *dst, SceSize dst_max_size, const char *fmt, module::vargs args) {
     TRACY_FUNC(sceClibSnprintf, dst, dst_max_size, fmt);
-    const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
+    const ThreadStateRef thread = emuenv.kernel.get_thread(thread_id);
 
     if (!thread) {
         return SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID;
     }
 
-    int result = utils::snprintf(dst, dst_max_size, fmt, *(thread->cpu), emuenv.mem, args);
+    const int result = utils::snprintf(dst, dst_max_size, fmt, *(thread->cpu), emuenv.mem, args);
 
-    if (!result) {
+    // An empty result is no error, the Vita returns its length of 0
+    if (result < 0) {
         return SCE_KERNEL_ERROR_INVALID_ARGUMENT;
     }
 
@@ -341,10 +434,11 @@ EXPORT(int, sceClibStrcatChk) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(Ptr<char>, sceClibStrchr, const char *str, int c) {
-    TRACY_FUNC(sceClibStrchr, str, c);
-    char *res = const_cast<char *>(strchr(str, c));
-    return Ptr<char>(res, emuenv.mem);
+EXPORT(Ptr<char>, sceClibStrchr, Ptr<const char> str, int ch) {
+    TRACY_FUNC(sceClibStrchr, str, ch);
+    const char *s = str.get(emuenv.mem);
+    const char *res = strchr(s, ch);
+    return res ? Ptr<char>(str.address() + static_cast<Address>(res - s)) : Ptr<char>();
 }
 
 EXPORT(int, sceClibStrcmp, const char *s1, const char *s2) {
@@ -420,41 +514,55 @@ EXPORT(uint32_t, sceClibStrnlen, const char *s1, SceSize maxlen) {
     return static_cast<uint32_t>(strnlen(s1, maxlen));
 }
 
-EXPORT(Ptr<char>, sceClibStrrchr, const char *src, int ch) {
+EXPORT(Ptr<char>, sceClibStrrchr, Ptr<const char> src, int ch) {
     TRACY_FUNC(sceClibStrrchr, src, ch);
-    char *res = const_cast<char *>(strrchr(src, ch));
-    return Ptr<char>(res, emuenv.mem);
+    const char *s = src.get(emuenv.mem);
+    const char *res = strrchr(s, ch);
+    return res ? Ptr<char>(src.address() + static_cast<Address>(res - s)) : Ptr<char>();
 }
 
-EXPORT(Ptr<char>, sceClibStrstr, const char *s1, const char *s2) {
+EXPORT(Ptr<char>, sceClibStrstr, Ptr<const char> s1, const char *s2) {
     TRACY_FUNC(sceClibStrstr, s1, s2);
-    char *res = const_cast<char *>(strstr(s1, s2));
-    return Ptr<char>(res, emuenv.mem);
+    const char *src = s1.get(emuenv.mem);
+    const char *res = strstr(src, s2);
+    return res ? Ptr<char>(s1.address() + static_cast<Address>(res - src)) : Ptr<char>();
 }
 
-EXPORT(int64_t, sceClibStrtoll, const char *str, char **endptr, int base) {
+EXPORT(int64_t, sceClibStrtoll, const char *str, Ptr<Ptr<char>> endptr, int base) {
     TRACY_FUNC(sceClibStrtoll, str, endptr, base);
-    return strtoll(str, endptr, base);
+    char *end = nullptr;
+    const int64_t res = strtoll(str, &end, base);
+    // the guest slot is 4 bytes wide, store a guest address instead of the host pointer
+    if (endptr)
+        *endptr.get(emuenv.mem) = Ptr<char>(end, emuenv.mem);
+    return res;
 }
 
+// Returns the byte as a signed char, in lower case if it is an ASCII letter
 EXPORT(int, sceClibTolower, char ch) {
     TRACY_FUNC(sceClibTolower, ch);
-    return tolower(ch);
+    // Not std::tolower, which is undefined for a negative char and maps more letters in some locales
+    const int c = static_cast<signed char>(ch);
+    return c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c;
 }
 
+// Returns the byte as a signed char, in upper case if it is an ASCII letter
 EXPORT(int, sceClibToupper, char ch) {
     TRACY_FUNC(sceClibToupper, ch);
-    return toupper(ch);
+    // Not std::toupper, for the same reasons as in sceClibTolower
+    const int c = static_cast<signed char>(ch);
+    return c >= 'a' && c <= 'z' ? c - 'a' + 'A' : c;
 }
 
-EXPORT(int, sceClibVdprintf) {
-    TRACY_FUNC(sceClibVdprintf);
-    return UNIMPLEMENTED();
+EXPORT(int, sceClibVdprintf, SceUID fd, const char *fmt, Address list) {
+    TRACY_FUNC(sceClibVdprintf, fd, fmt, list);
+    module::vargs args(list);
+    return print_to_descriptor(emuenv, thread_id, export_name, fd, fmt, args);
 }
 
 EXPORT(int, sceClibVprintf, const char *fmt, module::vargs args) {
     TRACY_FUNC(sceClibVprintf, fmt);
-    const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
+    const ThreadStateRef thread = emuenv.kernel.get_thread(thread_id);
     if (!thread) {
         return SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID;
     }
@@ -473,20 +581,21 @@ EXPORT(int, sceClibVprintf, const char *fmt, module::vargs args) {
 
 EXPORT(int, sceClibVsnprintf, char *dst, SceSize dst_max_size, const char *fmt, Address list) {
     TRACY_FUNC(sceClibVsnprintf, dst, dst_max_size, fmt, list);
-    const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
+    const ThreadStateRef thread = emuenv.kernel.get_thread(thread_id);
 
     module::vargs args(list);
     if (!thread) {
         return SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID;
     }
 
-    int result = utils::snprintf(dst, dst_max_size, fmt, *(thread->cpu), emuenv.mem, args);
+    const int result = utils::snprintf(dst, dst_max_size, fmt, *(thread->cpu), emuenv.mem, args);
 
-    if (!result) {
+    // Same as sceClibSnprintf: an empty result is no error, return the length
+    if (result < 0) {
         return SCE_KERNEL_ERROR_INVALID_ARGUMENT;
     }
 
-    return SCE_KERNEL_OK;
+    return result;
 }
 
 EXPORT(int, sceClibVsnprintfChk) {
@@ -494,9 +603,10 @@ EXPORT(int, sceClibVsnprintfChk) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, sceIoChstat) {
-    TRACY_FUNC(sceIoChstat);
-    return UNIMPLEMENTED();
+EXPORT(int, sceIoChstat, Ptr<const char> path, Ptr<const SceIoStat> stat, const int bits) {
+    TRACY_FUNC(sceIoChstat, path, stat, bits);
+    const GuestStackAlloc block(*emuenv.kernel.get_thread(thread_id)->cpu, sizeof(_sceIoPathOpt));
+    return CALL_EXPORT(_sceIoChstat, path, stat, bits, Ptr<const _sceIoPathOpt>(block.address()));
 }
 
 EXPORT(int, sceIoChstatAsync) {
@@ -504,9 +614,9 @@ EXPORT(int, sceIoChstatAsync) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, sceIoChstatByFd) {
-    TRACY_FUNC(sceIoChstatByFd);
-    return UNIMPLEMENTED();
+EXPORT(int, sceIoChstatByFd, const SceUID fd, Ptr<const SceIoStat> stat, const int bits) {
+    TRACY_FUNC(sceIoChstatByFd, fd, stat, bits);
+    return CALL_EXPORT(_sceIoChstatByFd, fd, stat, bits);
 }
 
 EXPORT(int, sceIoClose2) {
@@ -519,40 +629,9 @@ EXPORT(int, sceIoCompleteMultiple) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, sceIoDevctl, const char *dev, SceInt cmd, const void *indata, SceSize inlen, void *outdata, SceSize outlen) {
+EXPORT(int, sceIoDevctl, Ptr<const char> dev, SceInt cmd, Ptr<const void> indata, SceSize inlen, Ptr<void> outdata, SceSize outlen) {
     TRACY_FUNC(sceIoDevctl, dev, cmd, indata, inlen, outdata, outlen);
-    if (!dev || !outdata)
-        return RET_ERROR(SCE_ERROR_ERRNO_EINVAL);
-
-    // TODO: Turn the commands into an enum of commands
-    switch (cmd) {
-    case 12289: { // Get device capacity info?
-        assert(outlen == sizeof(SceIoDevInfo));
-
-        auto device = device::get_device(dev);
-        if (device == VitaIoDevice::_INVALID) {
-            LOG_ERROR("Cannot find device for path: {}", dev);
-            return RET_ERROR(SCE_ERROR_ERRNO_ENOENT);
-        }
-
-        fs::path dev_path = boost::describe::enum_to_string(device, "");
-        fs::path path = emuenv.vita_fs_path / dev_path;
-        fs::space_info space = fs::space(path);
-
-        ((SceIoDevInfo *)outdata)->max_size = space.capacity;
-        ((SceIoDevInfo *)outdata)->free_size = space.available;
-        STUBBED("cluster size = 4096");
-        ((SceIoDevInfo *)outdata)->cluster_size = 4096;
-        break;
-    }
-    default: {
-        LOG_WARN("Unhandled case for sceIoDevctl cmd={}", cmd);
-        assert(false);
-        return 0;
-    }
-    }
-
-    return 0;
+    return devctl_guest(emuenv.mem, emuenv.vita_fs_path, dev.address(), cmd, indata.address(), inlen, outdata.address(), outlen, export_name);
 }
 
 EXPORT(int, sceIoDevctlAsync) {
@@ -560,19 +639,21 @@ EXPORT(int, sceIoDevctlAsync) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, sceIoDopen, const char *dir) {
+EXPORT(int, sceIoDopen, Ptr<const char> dir) {
     TRACY_FUNC(sceIoDopen, dir);
-    return CALL_EXPORT(_sceIoDopen, dir);
+    const GuestStackAlloc block(*emuenv.kernel.get_thread(thread_id)->cpu, sizeof(_sceIoPathOpt));
+    return CALL_EXPORT(_sceIoDopen, dir, Ptr<const _sceIoPathOpt>(block.address()));
 }
 
-EXPORT(int, sceIoDread, const SceUID fd, SceIoDirent *dir) {
+EXPORT(int, sceIoDread, const SceUID fd, Ptr<SceIoDirent> dir) {
     TRACY_FUNC(sceIoDread, fd, dir);
     return CALL_EXPORT(_sceIoDread, fd, dir);
 }
 
-EXPORT(int, sceIoGetstat, const char *file, SceIoStat *stat) {
+EXPORT(int, sceIoGetstat, Ptr<const char> file, Ptr<SceIoStat> stat) {
     TRACY_FUNC(sceIoGetstat, file, stat);
-    return CALL_EXPORT(_sceIoGetstat, file, stat);
+    const GuestStackAlloc block(*emuenv.kernel.get_thread(thread_id)->cpu, sizeof(_sceIoPathOpt));
+    return CALL_EXPORT(_sceIoGetstat, file, stat, Ptr<const _sceIoPathOpt>(block.address()));
 }
 
 EXPORT(int, sceIoGetstatAsync) {
@@ -580,14 +661,14 @@ EXPORT(int, sceIoGetstatAsync) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, sceIoGetstatByFd, const SceUID fd, SceIoStat *stat) {
+EXPORT(int, sceIoGetstatByFd, const SceUID fd, Ptr<SceIoStat> stat) {
     TRACY_FUNC(sceIoGetstatByFd, fd, stat);
-    return stat_file_by_fd(emuenv.io, fd, stat, emuenv.vita_fs_path, export_name);
+    return CALL_EXPORT(_sceIoGetstatByFd, fd, stat);
 }
 
-EXPORT(int, sceIoIoctl, SceUID fd, int cmd, const void *argp, SceSize arglen, void *bufp, SceSize buflen) {
+EXPORT(int, sceIoIoctl, SceUID fd, int cmd, Ptr<const void> argp, SceSize arglen, Ptr<void> bufp, SceSize buflen) {
     TRACY_FUNC(sceIoIoctl, fd, cmd, argp, arglen, bufp, buflen);
-    return UNIMPLEMENTED();
+    return ioctl_guest(emuenv.io, emuenv.mem, fd, cmd, argp.address(), arglen, bufp.address(), buflen, export_name);
 }
 
 EXPORT(int, sceIoIoctlAsync) {
@@ -597,14 +678,7 @@ EXPORT(int, sceIoIoctlAsync) {
 
 EXPORT(SceOff, sceIoLseek, const SceUID fd, const SceOff offset, const SceIoSeekMode whence) {
     TRACY_FUNC(sceIoLseek, fd, offset, whence);
-    const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
-
-    Ptr<_sceIoLseekOpt> options = Ptr<_sceIoLseekOpt>(stack_alloc(*thread->cpu, sizeof(_sceIoLseekOpt)));
-    options.get(emuenv.mem)->offset = offset;
-    options.get(emuenv.mem)->whence = whence;
-    SceOff res = CALL_EXPORT(_sceIoLseek, fd, options);
-    stack_free(*thread->cpu, sizeof(_sceIoLseekOpt));
-    return res;
+    return seek_file(fd, offset, whence, emuenv.io, export_name);
 }
 
 EXPORT(int, sceIoLseekAsync) {
@@ -612,9 +686,10 @@ EXPORT(int, sceIoLseekAsync) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, sceIoMkdir, const char *dir, const SceMode mode) {
+EXPORT(int, sceIoMkdir, Ptr<const char> dir, const SceMode mode) {
     TRACY_FUNC(sceIoMkdir, dir, mode);
-    return CALL_EXPORT(_sceIoMkdir, dir, mode);
+    const GuestStackAlloc block(*emuenv.kernel.get_thread(thread_id)->cpu, sizeof(_sceIoPathOpt));
+    return CALL_EXPORT(_sceIoMkdir, dir, mode, Ptr<const _sceIoPathOpt>(block.address()));
 }
 
 EXPORT(int, sceIoMkdirAsync) {
@@ -622,17 +697,12 @@ EXPORT(int, sceIoMkdirAsync) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(SceUID, sceIoOpen, const char *file, const int flags, const SceMode mode) {
+EXPORT(SceUID, sceIoOpen, Ptr<const char> file, const int flags, const SceMode mode) {
     TRACY_FUNC(sceIoOpen, file, flags, mode);
-    if (file == nullptr) {
-        return RET_ERROR(SCE_ERROR_ERRNO_EINVAL);
-    }
-
     if (emuenv.cfg.current_config.file_loading_delay > 0)
         std::this_thread::sleep_for(std::chrono::milliseconds(emuenv.cfg.current_config.file_loading_delay));
-
-    LOG_INFO("Opening file: {}", file);
-    return open_file(emuenv.io, file, flags, emuenv.vita_fs_path, export_name);
+    const GuestStackAlloc block(*emuenv.kernel.get_thread(thread_id)->cpu, sizeof(_sceIoPathOpt));
+    return CALL_EXPORT(_sceIoOpen, file, flags, mode, Ptr<const _sceIoPathOpt>(block.address()));
 }
 
 EXPORT(int, sceIoOpenAsync) {
@@ -640,16 +710,9 @@ EXPORT(int, sceIoOpenAsync) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(SceSSize, sceIoPread, SceUID fd, void *buf, SceSize nbyte, SceOff offset) {
+EXPORT(SceSSize, sceIoPread, SceUID fd, Ptr<void> buf, SceSize nbyte, SceOff offset) {
     TRACY_FUNC(sceIoPread, fd, buf, nbyte, offset);
-    auto pos = tell_file(emuenv.io, fd, export_name);
-    if (pos < 0) {
-        return static_cast<SceSSize>(pos);
-    }
-    seek_file(fd, offset, SCE_SEEK_SET, emuenv.io, export_name);
-    const auto res = read_file(buf, emuenv.io, fd, nbyte, export_name);
-    seek_file(fd, pos, SCE_SEEK_SET, emuenv.io, export_name);
-    return res;
+    return pread_guest_buffer(emuenv.io, emuenv.mem, fd, buf.address(), nbyte, offset, export_name);
 }
 
 EXPORT(int, sceIoPreadAsync) {
@@ -657,16 +720,9 @@ EXPORT(int, sceIoPreadAsync) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(SceSSize, sceIoPwrite, SceUID fd, const void *buf, SceSize nbyte, SceOff offset) {
+EXPORT(SceSSize, sceIoPwrite, SceUID fd, Ptr<const void> buf, SceSize nbyte, SceOff offset) {
     TRACY_FUNC(sceIoPwrite, fd, buf, nbyte, offset);
-    auto pos = tell_file(emuenv.io, fd, export_name);
-    if (pos < 0) {
-        return static_cast<SceSSize>(pos);
-    }
-    seek_file(fd, offset, SCE_SEEK_SET, emuenv.io, export_name);
-    const auto res = write_file(fd, buf, nbyte, emuenv.io, export_name);
-    seek_file(fd, pos, SCE_SEEK_SET, emuenv.io, export_name);
-    return res;
+    return pwrite_guest_buffer(emuenv.io, emuenv.mem, fd, buf.address(), nbyte, offset, export_name);
 }
 
 EXPORT(int, sceIoPwriteAsync) {
@@ -679,12 +735,10 @@ EXPORT(int, sceIoRead2) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, sceIoRemove, const char *path) {
+EXPORT(int, sceIoRemove, Ptr<const char> path) {
     TRACY_FUNC(sceIoRemove, path);
-    if (path == nullptr) {
-        return RET_ERROR(SCE_ERROR_ERRNO_EINVAL);
-    }
-    return remove_file(emuenv.io, path, emuenv.vita_fs_path, export_name);
+    const GuestStackAlloc block(*emuenv.kernel.get_thread(thread_id)->cpu, sizeof(_sceIoPathOpt));
+    return CALL_EXPORT(_sceIoRemove, path, Ptr<const _sceIoPathOpt>(block.address()));
 }
 
 EXPORT(int, sceIoRemoveAsync) {
@@ -692,13 +746,10 @@ EXPORT(int, sceIoRemoveAsync) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, sceIoRename, const char *oldname, const char *newname) {
+EXPORT(int, sceIoRename, Ptr<const char> oldname, Ptr<const char> newname) {
     TRACY_FUNC(sceIoRename, oldname, newname);
-    if (!oldname || !newname)
-        return RET_ERROR(SCE_ERROR_ERRNO_EINVAL);
-
-    LOG_INFO("Renaming: {} to {}", oldname, newname);
-    return rename(emuenv.io, oldname, newname, emuenv.vita_fs_path, export_name);
+    const GuestStackAlloc block(*emuenv.kernel.get_thread(thread_id)->cpu, sizeof(_sceIoRenameOpt));
+    return CALL_EXPORT(_sceIoRename, oldname, newname, Ptr<const _sceIoRenameOpt>(block.address()));
 }
 
 EXPORT(int, sceIoRenameAsync) {
@@ -706,12 +757,10 @@ EXPORT(int, sceIoRenameAsync) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, sceIoRmdir, const char *path) {
+EXPORT(int, sceIoRmdir, Ptr<const char> path) {
     TRACY_FUNC(sceIoRmdir, path);
-    if (path == nullptr) {
-        return RET_ERROR(SCE_ERROR_ERRNO_EINVAL);
-    }
-    return remove_dir(emuenv.io, path, emuenv.vita_fs_path, export_name);
+    const GuestStackAlloc block(*emuenv.kernel.get_thread(thread_id)->cpu, sizeof(_sceIoPathOpt));
+    return CALL_EXPORT(_sceIoRmdir, path, Ptr<const _sceIoPathOpt>(block.address()));
 }
 
 EXPORT(int, sceIoRmdirAsync) {
@@ -719,9 +768,10 @@ EXPORT(int, sceIoRmdirAsync) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, sceIoSync) {
-    TRACY_FUNC(sceIoSync);
-    return UNIMPLEMENTED();
+EXPORT(int, sceIoSync, Ptr<const char> device, const SceUInt32 flag) {
+    TRACY_FUNC(sceIoSync, device, flag);
+    const GuestStackAlloc block(*emuenv.kernel.get_thread(thread_id)->cpu, sizeof(_sceIoPathOpt));
+    return CALL_EXPORT(_sceIoSync, device, flag, Ptr<const _sceIoPathOpt>(block.address()));
 }
 
 EXPORT(int, sceIoSyncAsync) {
@@ -734,374 +784,420 @@ EXPORT(int, sceIoWrite2) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, sceKernelAtomicAddAndGet16) {
-    TRACY_FUNC(sceKernelAtomicAddAndGet16);
-    return UNIMPLEMENTED();
+// The sum of two values, wrapping at the width of their type
+template <typename T>
+static T wrap_add(T a, T b) {
+    using U = std::make_unsigned_t<T>;
+    return static_cast<T>(static_cast<U>(a) + static_cast<U>(b));
 }
 
-EXPORT(int, sceKernelAtomicAddAndGet32) {
-    TRACY_FUNC(sceKernelAtomicAddAndGet32);
-    return UNIMPLEMENTED();
+// The difference of two values, wrapping at the width of their type
+template <typename T>
+static T wrap_sub(T a, T b) {
+    using U = std::make_unsigned_t<T>;
+    return static_cast<T>(static_cast<U>(a) - static_cast<U>(b));
 }
 
-EXPORT(int, sceKernelAtomicAddAndGet64) {
-    TRACY_FUNC(sceKernelAtomicAddAndGet64);
-    return UNIMPLEMENTED();
+// Sets *store to new_value if it holds value, and returns the old value either way
+template <typename T>
+static T atomic_compare_and_set(T *store, T value, T new_value) {
+    std::atomic_ref(*store).compare_exchange_strong(value, new_value);
+    return value;
 }
 
-EXPORT(int, sceKernelAtomicAddAndGet8) {
-    TRACY_FUNC(sceKernelAtomicAddAndGet8);
-    return UNIMPLEMENTED();
+// Adds value to *store, or stores limit instead once the sum reaches it, and returns whether it
+// did. Despite the name, that's what a Vita does. The sum is taken at 32 bits for the narrower
+// types, so it only wraps at 32 and 64 bits.
+template <typename T>
+static SceBool atomic_add_unless(T *store, T value, T limit) {
+    using Sum = std::conditional_t<sizeof(T) == 8, SceInt64, SceInt32>;
+    std::atomic_ref ref(*store);
+    T old = ref.load();
+    Sum sum;
+    do {
+        sum = wrap_add<Sum>(old, value);
+    } while (!ref.compare_exchange_weak(old, sum >= limit ? limit : static_cast<T>(sum)));
+    return sum >= limit;
 }
 
-EXPORT(int, sceKernelAtomicAddUnless16) {
-    TRACY_FUNC(sceKernelAtomicAddUnless16);
-    return UNIMPLEMENTED();
+// Decrements *store if it's positive, or at 8 and 16 bits also if it's 0, and returns the old value
+template <typename T>
+static T atomic_dec_if_positive(T *store) {
+    std::atomic_ref ref(*store);
+    T old = ref.load();
+    while ((sizeof(T) <= 2 ? old >= 0 : old > 0) && !ref.compare_exchange_weak(old, static_cast<T>(old - 1))) {
+    }
+    return old;
 }
 
-EXPORT(int, sceKernelAtomicAddUnless32) {
-    TRACY_FUNC(sceKernelAtomicAddUnless32);
-    return UNIMPLEMENTED();
+EXPORT(SceInt16, sceKernelAtomicAddAndGet16, SceInt16 *store, SceInt16 value) {
+    TRACY_FUNC(sceKernelAtomicAddAndGet16, store, value);
+    return wrap_add(std::atomic_ref(*store).fetch_add(value), value);
 }
 
-EXPORT(int, sceKernelAtomicAddUnless64) {
-    TRACY_FUNC(sceKernelAtomicAddUnless64);
-    return UNIMPLEMENTED();
+EXPORT(SceInt32, sceKernelAtomicAddAndGet32, SceInt32 *store, SceInt32 value) {
+    TRACY_FUNC(sceKernelAtomicAddAndGet32, store, value);
+    return wrap_add(std::atomic_ref(*store).fetch_add(value), value);
 }
 
-EXPORT(int, sceKernelAtomicAddUnless8) {
-    TRACY_FUNC(sceKernelAtomicAddUnless8);
-    return UNIMPLEMENTED();
+EXPORT(SceInt64, sceKernelAtomicAddAndGet64, SceInt64 *store, SceInt64 value) {
+    TRACY_FUNC(sceKernelAtomicAddAndGet64, store, value);
+    return wrap_add(std::atomic_ref(*store).fetch_add(value), value);
 }
 
-EXPORT(int, sceKernelAtomicAndAndGet16) {
-    TRACY_FUNC(sceKernelAtomicAndAndGet16);
-    return UNIMPLEMENTED();
+EXPORT(SceInt8, sceKernelAtomicAddAndGet8, SceInt8 *store, SceInt8 value) {
+    TRACY_FUNC(sceKernelAtomicAddAndGet8, store, value);
+    return wrap_add(std::atomic_ref(*store).fetch_add(value), value);
 }
 
-EXPORT(int, sceKernelAtomicAndAndGet32) {
-    TRACY_FUNC(sceKernelAtomicAndAndGet32);
-    return UNIMPLEMENTED();
+EXPORT(SceBool, sceKernelAtomicAddUnless16, SceInt16 *store, SceInt16 value, SceInt16 limit) {
+    TRACY_FUNC(sceKernelAtomicAddUnless16, store, value, limit);
+    return atomic_add_unless(store, value, limit);
 }
 
-EXPORT(int, sceKernelAtomicAndAndGet64) {
-    TRACY_FUNC(sceKernelAtomicAndAndGet64);
-    return UNIMPLEMENTED();
+EXPORT(SceBool, sceKernelAtomicAddUnless32, SceInt32 *store, SceInt32 value, SceInt32 limit) {
+    TRACY_FUNC(sceKernelAtomicAddUnless32, store, value, limit);
+    return atomic_add_unless(store, value, limit);
 }
 
-EXPORT(int, sceKernelAtomicAndAndGet8) {
-    TRACY_FUNC(sceKernelAtomicAndAndGet8);
-    return UNIMPLEMENTED();
+EXPORT(SceBool, sceKernelAtomicAddUnless64, SceInt64 *store, SceInt64 value, SceInt64 limit) {
+    TRACY_FUNC(sceKernelAtomicAddUnless64, store, value, limit);
+    return atomic_add_unless(store, value, limit);
 }
 
-EXPORT(int, sceKernelAtomicClearAndGet16) {
-    TRACY_FUNC(sceKernelAtomicClearAndGet16);
-    return UNIMPLEMENTED();
+EXPORT(SceBool, sceKernelAtomicAddUnless8, SceInt8 *store, SceInt8 value, SceInt8 limit) {
+    TRACY_FUNC(sceKernelAtomicAddUnless8, store, value, limit);
+    return atomic_add_unless(store, value, limit);
 }
 
-EXPORT(int, sceKernelAtomicClearAndGet32) {
-    TRACY_FUNC(sceKernelAtomicClearAndGet32);
-    return UNIMPLEMENTED();
+EXPORT(SceInt16, sceKernelAtomicAndAndGet16, SceInt16 *store, SceInt16 value) {
+    TRACY_FUNC(sceKernelAtomicAndAndGet16, store, value);
+    return static_cast<SceInt16>(std::atomic_ref(*store).fetch_and(value) & value);
 }
 
-EXPORT(int, sceKernelAtomicClearAndGet64) {
-    TRACY_FUNC(sceKernelAtomicClearAndGet64);
-    return UNIMPLEMENTED();
+EXPORT(SceInt32, sceKernelAtomicAndAndGet32, SceInt32 *store, SceInt32 value) {
+    TRACY_FUNC(sceKernelAtomicAndAndGet32, store, value);
+    return static_cast<SceInt32>(std::atomic_ref(*store).fetch_and(value) & value);
 }
 
-EXPORT(int, sceKernelAtomicClearAndGet8) {
-    TRACY_FUNC(sceKernelAtomicClearAndGet8);
-    return UNIMPLEMENTED();
+EXPORT(SceInt64, sceKernelAtomicAndAndGet64, SceInt64 *store, SceInt64 value) {
+    TRACY_FUNC(sceKernelAtomicAndAndGet64, store, value);
+    return static_cast<SceInt64>(std::atomic_ref(*store).fetch_and(value) & value);
 }
 
-EXPORT(int, sceKernelAtomicClearMask16) {
-    TRACY_FUNC(sceKernelAtomicClearMask16);
-    return UNIMPLEMENTED();
+EXPORT(SceInt8, sceKernelAtomicAndAndGet8, SceInt8 *store, SceInt8 value) {
+    TRACY_FUNC(sceKernelAtomicAndAndGet8, store, value);
+    return static_cast<SceInt8>(std::atomic_ref(*store).fetch_and(value) & value);
 }
 
-EXPORT(int, sceKernelAtomicClearMask32) {
-    TRACY_FUNC(sceKernelAtomicClearMask32);
-    return UNIMPLEMENTED();
+EXPORT(SceInt16, sceKernelAtomicClearAndGet16, SceInt16 *store, SceInt16 value) {
+    TRACY_FUNC(sceKernelAtomicClearAndGet16, store, value);
+    return static_cast<SceInt16>(std::atomic_ref(*store).fetch_and(static_cast<SceInt16>(~value)) & ~value);
 }
 
-EXPORT(int, sceKernelAtomicClearMask64) {
-    TRACY_FUNC(sceKernelAtomicClearMask64);
-    return UNIMPLEMENTED();
+EXPORT(SceInt32, sceKernelAtomicClearAndGet32, SceInt32 *store, SceInt32 value) {
+    TRACY_FUNC(sceKernelAtomicClearAndGet32, store, value);
+    return static_cast<SceInt32>(std::atomic_ref(*store).fetch_and(static_cast<SceInt32>(~value)) & ~value);
 }
 
-EXPORT(int, sceKernelAtomicClearMask8) {
-    TRACY_FUNC(sceKernelAtomicClearMask8);
-    return UNIMPLEMENTED();
+EXPORT(SceInt64, sceKernelAtomicClearAndGet64, SceInt64 *store, SceInt64 value) {
+    TRACY_FUNC(sceKernelAtomicClearAndGet64, store, value);
+    return static_cast<SceInt64>(std::atomic_ref(*store).fetch_and(static_cast<SceInt64>(~value)) & ~value);
 }
 
-EXPORT(int, sceKernelAtomicCompareAndSet16) {
-    TRACY_FUNC(sceKernelAtomicCompareAndSet16);
-    return UNIMPLEMENTED();
+EXPORT(SceInt8, sceKernelAtomicClearAndGet8, SceInt8 *store, SceInt8 value) {
+    TRACY_FUNC(sceKernelAtomicClearAndGet8, store, value);
+    return static_cast<SceInt8>(std::atomic_ref(*store).fetch_and(static_cast<SceInt8>(~value)) & ~value);
 }
 
-EXPORT(int, sceKernelAtomicCompareAndSet32) {
-    TRACY_FUNC(sceKernelAtomicCompareAndSet32);
-    return UNIMPLEMENTED();
+EXPORT(void, sceKernelAtomicClearMask16, SceInt16 *store, SceInt16 value) {
+    TRACY_FUNC(sceKernelAtomicClearMask16, store, value);
+    std::atomic_ref(*store).fetch_and(static_cast<SceInt16>(~value));
 }
 
-EXPORT(int, sceKernelAtomicCompareAndSet64) {
-    TRACY_FUNC(sceKernelAtomicCompareAndSet64);
-    return UNIMPLEMENTED();
+EXPORT(void, sceKernelAtomicClearMask32, SceInt32 *store, SceInt32 value) {
+    TRACY_FUNC(sceKernelAtomicClearMask32, store, value);
+    std::atomic_ref(*store).fetch_and(static_cast<SceInt32>(~value));
 }
 
-EXPORT(int, sceKernelAtomicCompareAndSet8) {
-    TRACY_FUNC(sceKernelAtomicCompareAndSet8);
-    return UNIMPLEMENTED();
+EXPORT(void, sceKernelAtomicClearMask64, SceInt64 *store, SceInt64 value) {
+    TRACY_FUNC(sceKernelAtomicClearMask64, store, value);
+    std::atomic_ref(*store).fetch_and(static_cast<SceInt64>(~value));
 }
 
-EXPORT(int, sceKernelAtomicDecIfPositive16) {
-    TRACY_FUNC(sceKernelAtomicDecIfPositive16);
-    return UNIMPLEMENTED();
+EXPORT(void, sceKernelAtomicClearMask8, SceInt8 *store, SceInt8 value) {
+    TRACY_FUNC(sceKernelAtomicClearMask8, store, value);
+    std::atomic_ref(*store).fetch_and(static_cast<SceInt8>(~value));
 }
 
-EXPORT(int, sceKernelAtomicDecIfPositive32) {
-    TRACY_FUNC(sceKernelAtomicDecIfPositive32);
-    return UNIMPLEMENTED();
+EXPORT(SceInt16, sceKernelAtomicCompareAndSet16, SceInt16 *store, SceInt16 value, SceInt16 new_value) {
+    TRACY_FUNC(sceKernelAtomicCompareAndSet16, store, value, new_value);
+    return atomic_compare_and_set(store, value, new_value);
 }
 
-EXPORT(int, sceKernelAtomicDecIfPositive64) {
-    TRACY_FUNC(sceKernelAtomicDecIfPositive64);
-    return UNIMPLEMENTED();
+EXPORT(SceInt32, sceKernelAtomicCompareAndSet32, SceInt32 *store, SceInt32 value, SceInt32 new_value) {
+    TRACY_FUNC(sceKernelAtomicCompareAndSet32, store, value, new_value);
+    return atomic_compare_and_set(store, value, new_value);
 }
 
-EXPORT(int, sceKernelAtomicDecIfPositive8) {
-    TRACY_FUNC(sceKernelAtomicDecIfPositive8);
-    return UNIMPLEMENTED();
+EXPORT(SceInt64, sceKernelAtomicCompareAndSet64, SceInt64 *store, SceInt64 value, SceInt64 new_value) {
+    TRACY_FUNC(sceKernelAtomicCompareAndSet64, store, value, new_value);
+    return atomic_compare_and_set(store, value, new_value);
 }
 
-EXPORT(int, sceKernelAtomicGetAndAdd16) {
-    TRACY_FUNC(sceKernelAtomicGetAndAdd16);
-    return UNIMPLEMENTED();
+EXPORT(SceInt8, sceKernelAtomicCompareAndSet8, SceInt8 *store, SceInt8 value, SceInt8 new_value) {
+    TRACY_FUNC(sceKernelAtomicCompareAndSet8, store, value, new_value);
+    return atomic_compare_and_set(store, value, new_value);
 }
 
-EXPORT(int, sceKernelAtomicGetAndAdd32) {
-    TRACY_FUNC(sceKernelAtomicGetAndAdd32);
-    return UNIMPLEMENTED();
+EXPORT(SceInt16, sceKernelAtomicDecIfPositive16, SceInt16 *store) {
+    TRACY_FUNC(sceKernelAtomicDecIfPositive16, store);
+    return atomic_dec_if_positive(store);
 }
 
-EXPORT(int, sceKernelAtomicGetAndAdd64) {
-    TRACY_FUNC(sceKernelAtomicGetAndAdd64);
-    return UNIMPLEMENTED();
+EXPORT(SceInt32, sceKernelAtomicDecIfPositive32, SceInt32 *store) {
+    TRACY_FUNC(sceKernelAtomicDecIfPositive32, store);
+    return atomic_dec_if_positive(store);
 }
 
-EXPORT(int, sceKernelAtomicGetAndAdd8) {
-    TRACY_FUNC(sceKernelAtomicGetAndAdd8);
-    return UNIMPLEMENTED();
+EXPORT(SceInt64, sceKernelAtomicDecIfPositive64, SceInt64 *store) {
+    TRACY_FUNC(sceKernelAtomicDecIfPositive64, store);
+    return atomic_dec_if_positive(store);
 }
 
-EXPORT(int, sceKernelAtomicGetAndAnd16) {
-    TRACY_FUNC(sceKernelAtomicGetAndAnd16);
-    return UNIMPLEMENTED();
+EXPORT(SceInt8, sceKernelAtomicDecIfPositive8, SceInt8 *store) {
+    TRACY_FUNC(sceKernelAtomicDecIfPositive8, store);
+    return atomic_dec_if_positive(store);
 }
 
-EXPORT(int, sceKernelAtomicGetAndAnd32) {
-    TRACY_FUNC(sceKernelAtomicGetAndAnd32);
-    return UNIMPLEMENTED();
+EXPORT(SceInt16, sceKernelAtomicGetAndAdd16, SceInt16 *store, SceInt16 value) {
+    TRACY_FUNC(sceKernelAtomicGetAndAdd16, store, value);
+    return std::atomic_ref(*store).fetch_add(value);
 }
 
-EXPORT(int, sceKernelAtomicGetAndAnd64) {
-    TRACY_FUNC(sceKernelAtomicGetAndAnd64);
-    return UNIMPLEMENTED();
+EXPORT(SceInt32, sceKernelAtomicGetAndAdd32, SceInt32 *store, SceInt32 value) {
+    TRACY_FUNC(sceKernelAtomicGetAndAdd32, store, value);
+    return std::atomic_ref(*store).fetch_add(value);
 }
 
-EXPORT(int, sceKernelAtomicGetAndAnd8) {
-    TRACY_FUNC(sceKernelAtomicGetAndAnd8);
-    return UNIMPLEMENTED();
+EXPORT(SceInt64, sceKernelAtomicGetAndAdd64, SceInt64 *store, SceInt64 value) {
+    TRACY_FUNC(sceKernelAtomicGetAndAdd64, store, value);
+    return std::atomic_ref(*store).fetch_add(value);
 }
 
-EXPORT(int, sceKernelAtomicGetAndClear16) {
-    TRACY_FUNC(sceKernelAtomicGetAndClear16);
-    return UNIMPLEMENTED();
+EXPORT(SceInt8, sceKernelAtomicGetAndAdd8, SceInt8 *store, SceInt8 value) {
+    TRACY_FUNC(sceKernelAtomicGetAndAdd8, store, value);
+    return std::atomic_ref(*store).fetch_add(value);
 }
 
-EXPORT(int, sceKernelAtomicGetAndClear32) {
-    TRACY_FUNC(sceKernelAtomicGetAndClear32);
-    return UNIMPLEMENTED();
+EXPORT(SceInt16, sceKernelAtomicGetAndAnd16, SceInt16 *store, SceInt16 value) {
+    TRACY_FUNC(sceKernelAtomicGetAndAnd16, store, value);
+    return std::atomic_ref(*store).fetch_and(value);
 }
 
-EXPORT(int, sceKernelAtomicGetAndClear64) {
-    TRACY_FUNC(sceKernelAtomicGetAndClear64);
-    return UNIMPLEMENTED();
+EXPORT(SceInt32, sceKernelAtomicGetAndAnd32, SceInt32 *store, SceInt32 value) {
+    TRACY_FUNC(sceKernelAtomicGetAndAnd32, store, value);
+    return std::atomic_ref(*store).fetch_and(value);
 }
 
-EXPORT(int, sceKernelAtomicGetAndClear8) {
-    TRACY_FUNC(sceKernelAtomicGetAndClear8);
-    return UNIMPLEMENTED();
+EXPORT(SceInt64, sceKernelAtomicGetAndAnd64, SceInt64 *store, SceInt64 value) {
+    TRACY_FUNC(sceKernelAtomicGetAndAnd64, store, value);
+    return std::atomic_ref(*store).fetch_and(value);
 }
 
-EXPORT(int, sceKernelAtomicGetAndOr16) {
-    TRACY_FUNC(sceKernelAtomicGetAndOr16);
-    return UNIMPLEMENTED();
+EXPORT(SceInt8, sceKernelAtomicGetAndAnd8, SceInt8 *store, SceInt8 value) {
+    TRACY_FUNC(sceKernelAtomicGetAndAnd8, store, value);
+    return std::atomic_ref(*store).fetch_and(value);
 }
 
-EXPORT(int, sceKernelAtomicGetAndOr32) {
-    TRACY_FUNC(sceKernelAtomicGetAndOr32);
-    return UNIMPLEMENTED();
+EXPORT(SceInt16, sceKernelAtomicGetAndClear16, SceInt16 *store, SceInt16 value) {
+    TRACY_FUNC(sceKernelAtomicGetAndClear16, store, value);
+    return std::atomic_ref(*store).fetch_and(static_cast<SceInt16>(~value));
 }
 
-EXPORT(int, sceKernelAtomicGetAndOr64) {
-    TRACY_FUNC(sceKernelAtomicGetAndOr64);
-    return UNIMPLEMENTED();
+EXPORT(SceInt32, sceKernelAtomicGetAndClear32, SceInt32 *store, SceInt32 value) {
+    TRACY_FUNC(sceKernelAtomicGetAndClear32, store, value);
+    return std::atomic_ref(*store).fetch_and(static_cast<SceInt32>(~value));
 }
 
-EXPORT(int, sceKernelAtomicGetAndOr8) {
-    TRACY_FUNC(sceKernelAtomicGetAndOr8);
-    return UNIMPLEMENTED();
+EXPORT(SceInt64, sceKernelAtomicGetAndClear64, SceInt64 *store, SceInt64 value) {
+    TRACY_FUNC(sceKernelAtomicGetAndClear64, store, value);
+    return std::atomic_ref(*store).fetch_and(static_cast<SceInt64>(~value));
 }
 
-EXPORT(int, sceKernelAtomicGetAndSet16) {
-    TRACY_FUNC(sceKernelAtomicGetAndSet16);
-    return UNIMPLEMENTED();
+EXPORT(SceInt8, sceKernelAtomicGetAndClear8, SceInt8 *store, SceInt8 value) {
+    TRACY_FUNC(sceKernelAtomicGetAndClear8, store, value);
+    return std::atomic_ref(*store).fetch_and(static_cast<SceInt8>(~value));
 }
 
-EXPORT(int, sceKernelAtomicGetAndSet32) {
-    TRACY_FUNC(sceKernelAtomicGetAndSet32);
-    return UNIMPLEMENTED();
+EXPORT(SceInt16, sceKernelAtomicGetAndOr16, SceInt16 *store, SceInt16 value) {
+    TRACY_FUNC(sceKernelAtomicGetAndOr16, store, value);
+    return std::atomic_ref(*store).fetch_or(value);
 }
 
-EXPORT(int, sceKernelAtomicGetAndSet64) {
-    TRACY_FUNC(sceKernelAtomicGetAndSet64);
-    return UNIMPLEMENTED();
+EXPORT(SceInt32, sceKernelAtomicGetAndOr32, SceInt32 *store, SceInt32 value) {
+    TRACY_FUNC(sceKernelAtomicGetAndOr32, store, value);
+    return std::atomic_ref(*store).fetch_or(value);
 }
 
-EXPORT(int, sceKernelAtomicGetAndSet8) {
-    TRACY_FUNC(sceKernelAtomicGetAndSet8);
-    return UNIMPLEMENTED();
+EXPORT(SceInt64, sceKernelAtomicGetAndOr64, SceInt64 *store, SceInt64 value) {
+    TRACY_FUNC(sceKernelAtomicGetAndOr64, store, value);
+    return std::atomic_ref(*store).fetch_or(value);
 }
 
-EXPORT(int, sceKernelAtomicGetAndSub16) {
-    TRACY_FUNC(sceKernelAtomicGetAndSub16);
-    return UNIMPLEMENTED();
+EXPORT(SceInt8, sceKernelAtomicGetAndOr8, SceInt8 *store, SceInt8 value) {
+    TRACY_FUNC(sceKernelAtomicGetAndOr8, store, value);
+    return std::atomic_ref(*store).fetch_or(value);
 }
 
-EXPORT(int, sceKernelAtomicGetAndSub32) {
-    TRACY_FUNC(sceKernelAtomicGetAndSub32);
-    return UNIMPLEMENTED();
+EXPORT(SceInt16, sceKernelAtomicGetAndSet16, SceInt16 *store, SceInt16 value) {
+    TRACY_FUNC(sceKernelAtomicGetAndSet16, store, value);
+    return std::atomic_ref(*store).exchange(value);
 }
 
-EXPORT(int, sceKernelAtomicGetAndSub64) {
-    TRACY_FUNC(sceKernelAtomicGetAndSub64);
-    return UNIMPLEMENTED();
+EXPORT(SceInt32, sceKernelAtomicGetAndSet32, SceInt32 *store, SceInt32 value) {
+    TRACY_FUNC(sceKernelAtomicGetAndSet32, store, value);
+    return std::atomic_ref(*store).exchange(value);
 }
 
-EXPORT(int, sceKernelAtomicGetAndSub8) {
-    TRACY_FUNC(sceKernelAtomicGetAndSub8);
-    return UNIMPLEMENTED();
+EXPORT(SceInt64, sceKernelAtomicGetAndSet64, SceInt64 *store, SceInt64 value) {
+    TRACY_FUNC(sceKernelAtomicGetAndSet64, store, value);
+    return std::atomic_ref(*store).exchange(value);
 }
 
-EXPORT(int, sceKernelAtomicGetAndXor16) {
-    TRACY_FUNC(sceKernelAtomicGetAndXor16);
-    return UNIMPLEMENTED();
+EXPORT(SceInt8, sceKernelAtomicGetAndSet8, SceInt8 *store, SceInt8 value) {
+    TRACY_FUNC(sceKernelAtomicGetAndSet8, store, value);
+    return std::atomic_ref(*store).exchange(value);
 }
 
-EXPORT(int, sceKernelAtomicGetAndXor32) {
-    TRACY_FUNC(sceKernelAtomicGetAndXor32);
-    return UNIMPLEMENTED();
+EXPORT(SceInt16, sceKernelAtomicGetAndSub16, SceInt16 *store, SceInt16 value) {
+    TRACY_FUNC(sceKernelAtomicGetAndSub16, store, value);
+    return std::atomic_ref(*store).fetch_sub(value);
 }
 
-EXPORT(int, sceKernelAtomicGetAndXor64) {
-    TRACY_FUNC(sceKernelAtomicGetAndXor64);
-    return UNIMPLEMENTED();
+EXPORT(SceInt32, sceKernelAtomicGetAndSub32, SceInt32 *store, SceInt32 value) {
+    TRACY_FUNC(sceKernelAtomicGetAndSub32, store, value);
+    return std::atomic_ref(*store).fetch_sub(value);
 }
 
-EXPORT(int, sceKernelAtomicGetAndXor8) {
-    TRACY_FUNC(sceKernelAtomicGetAndXor8);
-    return UNIMPLEMENTED();
+EXPORT(SceInt64, sceKernelAtomicGetAndSub64, SceInt64 *store, SceInt64 value) {
+    TRACY_FUNC(sceKernelAtomicGetAndSub64, store, value);
+    return std::atomic_ref(*store).fetch_sub(value);
 }
 
-EXPORT(int, sceKernelAtomicOrAndGet16) {
-    TRACY_FUNC(sceKernelAtomicOrAndGet16);
-    return UNIMPLEMENTED();
+EXPORT(SceInt8, sceKernelAtomicGetAndSub8, SceInt8 *store, SceInt8 value) {
+    TRACY_FUNC(sceKernelAtomicGetAndSub8, store, value);
+    return std::atomic_ref(*store).fetch_sub(value);
 }
 
-EXPORT(int, sceKernelAtomicOrAndGet32) {
-    TRACY_FUNC(sceKernelAtomicOrAndGet32);
-    return UNIMPLEMENTED();
+EXPORT(SceInt16, sceKernelAtomicGetAndXor16, SceInt16 *store, SceInt16 value) {
+    TRACY_FUNC(sceKernelAtomicGetAndXor16, store, value);
+    return std::atomic_ref(*store).fetch_xor(value);
 }
 
-EXPORT(int, sceKernelAtomicOrAndGet64) {
-    TRACY_FUNC(sceKernelAtomicOrAndGet64);
-    return UNIMPLEMENTED();
+EXPORT(SceInt32, sceKernelAtomicGetAndXor32, SceInt32 *store, SceInt32 value) {
+    TRACY_FUNC(sceKernelAtomicGetAndXor32, store, value);
+    return std::atomic_ref(*store).fetch_xor(value);
 }
 
-EXPORT(int, sceKernelAtomicOrAndGet8) {
-    TRACY_FUNC(sceKernelAtomicOrAndGet8);
-    return UNIMPLEMENTED();
+EXPORT(SceInt64, sceKernelAtomicGetAndXor64, SceInt64 *store, SceInt64 value) {
+    TRACY_FUNC(sceKernelAtomicGetAndXor64, store, value);
+    return std::atomic_ref(*store).fetch_xor(value);
 }
 
-EXPORT(int, sceKernelAtomicSet16) {
-    TRACY_FUNC(sceKernelAtomicSet16);
-    return UNIMPLEMENTED();
+EXPORT(SceInt8, sceKernelAtomicGetAndXor8, SceInt8 *store, SceInt8 value) {
+    TRACY_FUNC(sceKernelAtomicGetAndXor8, store, value);
+    return std::atomic_ref(*store).fetch_xor(value);
 }
 
-EXPORT(int, sceKernelAtomicSet32) {
-    TRACY_FUNC(sceKernelAtomicSet32);
-    return UNIMPLEMENTED();
+EXPORT(SceInt16, sceKernelAtomicOrAndGet16, SceInt16 *store, SceInt16 value) {
+    TRACY_FUNC(sceKernelAtomicOrAndGet16, store, value);
+    return static_cast<SceInt16>(std::atomic_ref(*store).fetch_or(value) | value);
 }
 
-EXPORT(int, sceKernelAtomicSet64) {
-    TRACY_FUNC(sceKernelAtomicSet64);
-    return UNIMPLEMENTED();
+EXPORT(SceInt32, sceKernelAtomicOrAndGet32, SceInt32 *store, SceInt32 value) {
+    TRACY_FUNC(sceKernelAtomicOrAndGet32, store, value);
+    return static_cast<SceInt32>(std::atomic_ref(*store).fetch_or(value) | value);
 }
 
-EXPORT(int, sceKernelAtomicSet8) {
-    TRACY_FUNC(sceKernelAtomicSet8);
-    return UNIMPLEMENTED();
+EXPORT(SceInt64, sceKernelAtomicOrAndGet64, SceInt64 *store, SceInt64 value) {
+    TRACY_FUNC(sceKernelAtomicOrAndGet64, store, value);
+    return static_cast<SceInt64>(std::atomic_ref(*store).fetch_or(value) | value);
 }
 
-EXPORT(int, sceKernelAtomicSubAndGet16) {
-    TRACY_FUNC(sceKernelAtomicSubAndGet16);
-    return UNIMPLEMENTED();
+EXPORT(SceInt8, sceKernelAtomicOrAndGet8, SceInt8 *store, SceInt8 value) {
+    TRACY_FUNC(sceKernelAtomicOrAndGet8, store, value);
+    return static_cast<SceInt8>(std::atomic_ref(*store).fetch_or(value) | value);
 }
 
-EXPORT(int, sceKernelAtomicSubAndGet32) {
-    TRACY_FUNC(sceKernelAtomicSubAndGet32);
-    return UNIMPLEMENTED();
+EXPORT(void, sceKernelAtomicSet16, SceInt16 *store, SceInt16 value) {
+    TRACY_FUNC(sceKernelAtomicSet16, store, value);
+    std::atomic_ref(*store).store(value);
 }
 
-EXPORT(int, sceKernelAtomicSubAndGet64) {
-    TRACY_FUNC(sceKernelAtomicSubAndGet64);
-    return UNIMPLEMENTED();
+EXPORT(void, sceKernelAtomicSet32, SceInt32 *store, SceInt32 value) {
+    TRACY_FUNC(sceKernelAtomicSet32, store, value);
+    std::atomic_ref(*store).store(value);
 }
 
-EXPORT(int, sceKernelAtomicSubAndGet8) {
-    TRACY_FUNC(sceKernelAtomicSubAndGet8);
-    return UNIMPLEMENTED();
+EXPORT(void, sceKernelAtomicSet64, SceInt64 *store, SceInt64 value) {
+    TRACY_FUNC(sceKernelAtomicSet64, store, value);
+    std::atomic_ref(*store).store(value);
 }
 
-EXPORT(int, sceKernelAtomicXorAndGet16) {
-    TRACY_FUNC(sceKernelAtomicXorAndGet16);
-    return UNIMPLEMENTED();
+EXPORT(void, sceKernelAtomicSet8, SceInt8 *store, SceInt8 value) {
+    TRACY_FUNC(sceKernelAtomicSet8, store, value);
+    std::atomic_ref(*store).store(value);
 }
 
-EXPORT(int, sceKernelAtomicXorAndGet32) {
-    TRACY_FUNC(sceKernelAtomicXorAndGet32);
-    return UNIMPLEMENTED();
+EXPORT(SceInt16, sceKernelAtomicSubAndGet16, SceInt16 *store, SceInt16 value) {
+    TRACY_FUNC(sceKernelAtomicSubAndGet16, store, value);
+    return wrap_sub(std::atomic_ref(*store).fetch_sub(value), value);
 }
 
-EXPORT(int, sceKernelAtomicXorAndGet64) {
-    TRACY_FUNC(sceKernelAtomicXorAndGet64);
-    return UNIMPLEMENTED();
+EXPORT(SceInt32, sceKernelAtomicSubAndGet32, SceInt32 *store, SceInt32 value) {
+    TRACY_FUNC(sceKernelAtomicSubAndGet32, store, value);
+    return wrap_sub(std::atomic_ref(*store).fetch_sub(value), value);
 }
 
-EXPORT(int, sceKernelAtomicXorAndGet8) {
-    TRACY_FUNC(sceKernelAtomicXorAndGet8);
-    return UNIMPLEMENTED();
+EXPORT(SceInt64, sceKernelAtomicSubAndGet64, SceInt64 *store, SceInt64 value) {
+    TRACY_FUNC(sceKernelAtomicSubAndGet64, store, value);
+    return wrap_sub(std::atomic_ref(*store).fetch_sub(value), value);
 }
 
-EXPORT(int, sceKernelBacktrace) {
-    TRACY_FUNC(sceKernelBacktrace);
-    return UNIMPLEMENTED();
+EXPORT(SceInt8, sceKernelAtomicSubAndGet8, SceInt8 *store, SceInt8 value) {
+    TRACY_FUNC(sceKernelAtomicSubAndGet8, store, value);
+    return wrap_sub(std::atomic_ref(*store).fetch_sub(value), value);
 }
 
-EXPORT(int, sceKernelBacktraceSelf) {
-    TRACY_FUNC(sceKernelBacktraceSelf);
-    return UNIMPLEMENTED();
+EXPORT(SceInt16, sceKernelAtomicXorAndGet16, SceInt16 *store, SceInt16 value) {
+    TRACY_FUNC(sceKernelAtomicXorAndGet16, store, value);
+    return static_cast<SceInt16>(std::atomic_ref(*store).fetch_xor(value) ^ value);
+}
+
+EXPORT(SceInt32, sceKernelAtomicXorAndGet32, SceInt32 *store, SceInt32 value) {
+    TRACY_FUNC(sceKernelAtomicXorAndGet32, store, value);
+    return static_cast<SceInt32>(std::atomic_ref(*store).fetch_xor(value) ^ value);
+}
+
+EXPORT(SceInt64, sceKernelAtomicXorAndGet64, SceInt64 *store, SceInt64 value) {
+    TRACY_FUNC(sceKernelAtomicXorAndGet64, store, value);
+    return static_cast<SceInt64>(std::atomic_ref(*store).fetch_xor(value) ^ value);
+}
+
+EXPORT(SceInt8, sceKernelAtomicXorAndGet8, SceInt8 *store, SceInt8 value) {
+    TRACY_FUNC(sceKernelAtomicXorAndGet8, store, value);
+    return static_cast<SceInt8>(std::atomic_ref(*store).fetch_xor(value) ^ value);
+}
+
+EXPORT(SceInt32, sceKernelBacktrace, SceUID thread, Ptr<void> frames, SceSize size, Ptr<SceUInt32> count, SceInt32 mode) {
+    TRACY_FUNC(sceKernelBacktrace, thread, frames, size, count, mode);
+    return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_PERMISSION);
+}
+
+EXPORT(SceInt32, sceKernelBacktraceSelf, Ptr<void> frames, SceSize size, Ptr<SceUInt32> count, SceUInt32 flags) {
+    TRACY_FUNC(sceKernelBacktraceSelf, frames, size, count, flags);
+    return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_PERMISSION);
 }
 
 EXPORT(int, sceKernelCallModuleExit) {
@@ -1109,63 +1205,89 @@ EXPORT(int, sceKernelCallModuleExit) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, sceKernelCallWithChangeStack) {
-    TRACY_FUNC(sceKernelCallWithChangeStack);
-    return UNIMPLEMENTED();
+EXPORT(int, sceKernelCallWithChangeStack, Address base, SceSize size, Address func, int arg) {
+    TRACY_FUNC(sceKernelCallWithChangeStack, base, size, func, arg);
+    const ThreadStateRef thread = emuenv.kernel.get_thread(thread_id);
+    // func runs with sp at the top of the new stack, which is the thread's stack in TLS slots 2 and 3 meanwhile
+    const Address top = base + size;
+    const uint32_t sp = thread->cpu->get_sp();
+    const int old_top = std::exchange(thread->tls_slot(TLS_SP_TOP), static_cast<int>(top));
+    const int old_bottom = std::exchange(thread->tls_slot(TLS_SP_BOTTOM), static_cast<int>(base));
+    thread->cpu->set_sp(top);
+    const std::optional<uint32_t> returned = thread->call_guest(func, { static_cast<uint32_t>(arg), 0xDEADBEEF, 0xDEADBEEF, 0xDEADBEEF });
+    thread->cpu->set_sp(sp);
+    thread->tls_slot(TLS_SP_TOP) = old_top;
+    thread->tls_slot(TLS_SP_BOTTOM) = old_bottom;
+    // A call cut short only comes with the thread's end, which doesn't use the result
+    return static_cast<int>(returned.value_or(0));
 }
 
-EXPORT(int, sceKernelCancelEvent) {
-    TRACY_FUNC(sceKernelCancelEvent);
-    return UNIMPLEMENTED();
+EXPORT(SceInt32, sceKernelCancelEvent, SceUID eventId, Ptr<SceUInt32> pNumWaitThreads) {
+    TRACY_FUNC(sceKernelCancelEvent, eventId, pNumWaitThreads);
+    return CALL_EXPORT(_sceKernelCancelEvent, eventId, pNumWaitThreads);
 }
 
-EXPORT(SceInt32, sceKernelCancelEventFlag, SceUID event_id, SceUInt pattern, SceUInt32 *num_wait_thread) {
+EXPORT(SceInt32, sceKernelCancelEventFlag, SceUID event_id, SceUInt pattern, Ptr<SceUInt32> num_wait_thread) {
     TRACY_FUNC(sceKernelCancelEventFlag, event_id, pattern, num_wait_thread);
     return CALL_EXPORT(_sceKernelCancelEventFlag, event_id, pattern, num_wait_thread);
 }
 
-EXPORT(int, sceKernelCancelEventWithSetPattern) {
-    TRACY_FUNC(sceKernelCancelEventWithSetPattern);
-    return UNIMPLEMENTED();
+EXPORT(SceInt32, sceKernelCancelEventWithSetPattern, SceUID eventId, SceUInt32 setPattern, SceUInt64 userData, Ptr<SceUInt32> pNumWaitThreads) {
+    TRACY_FUNC(sceKernelCancelEventWithSetPattern, eventId, setPattern, userData, pNumWaitThreads);
+    const ThreadStateRef thread = emuenv.kernel.get_thread(thread_id);
+
+    Ptr<SceKernelCancelEventWithSetPattern_opt> options = Ptr<SceKernelCancelEventWithSetPattern_opt>(thread->cpu->stack_alloc(sizeof(SceKernelCancelEventWithSetPattern_opt)));
+    options.get(emuenv.mem)->userData = userData;
+    options.get(emuenv.mem)->pNumWaitThreads = pNumWaitThreads;
+    const SceInt32 res = CALL_EXPORT(_sceKernelCancelEventWithSetPattern, eventId, setPattern, options);
+    thread->cpu->stack_free(sizeof(SceKernelCancelEventWithSetPattern_opt));
+    return res;
 }
 
-EXPORT(int, sceKernelCancelMsgPipe) {
-    TRACY_FUNC(sceKernelCancelMsgPipe);
-    return UNIMPLEMENTED();
+EXPORT(SceInt32, sceKernelCancelMsgPipe, SceUID msgPipeId, Ptr<SceUInt32> pNumSendWaitThreads, Ptr<SceUInt32> pNumReceiveWaitThreads) {
+    TRACY_FUNC(sceKernelCancelMsgPipe, msgPipeId, pNumSendWaitThreads, pNumReceiveWaitThreads);
+    return CALL_EXPORT(_sceKernelCancelMsgPipe, msgPipeId, pNumSendWaitThreads, pNumReceiveWaitThreads);
 }
 
-EXPORT(int, sceKernelCancelMutex) {
-    TRACY_FUNC(sceKernelCancelMutex);
-    return UNIMPLEMENTED();
+EXPORT(SceInt32, sceKernelCancelMutex, SceUID mutexId, SceInt32 newCount, Ptr<SceUInt32> pNumWaitThreads) {
+    TRACY_FUNC(sceKernelCancelMutex, mutexId, newCount, pNumWaitThreads);
+    return CALL_EXPORT(_sceKernelCancelMutex, mutexId, newCount, pNumWaitThreads);
 }
 
-EXPORT(int, sceKernelCancelRWLock) {
-    TRACY_FUNC(sceKernelCancelRWLock);
-    return UNIMPLEMENTED();
+EXPORT(SceInt32, sceKernelCancelRWLock, SceUID rwLockId, Ptr<SceUInt32> pNumReadWaitThreads, Ptr<SceUInt32> pNumWriteWaitThreads, SceInt32 flag) {
+    TRACY_FUNC(sceKernelCancelRWLock, rwLockId, pNumReadWaitThreads, pNumWriteWaitThreads, flag);
+    return CALL_EXPORT(_sceKernelCancelRWLock, rwLockId, pNumReadWaitThreads, pNumWriteWaitThreads, flag);
 }
 
-EXPORT(int, sceKernelCancelSema, SceUID semaId, SceInt32 setCount, SceUInt32 *pNumWaitThreads) {
+EXPORT(int, sceKernelCancelSema, SceUID semaId, SceInt32 setCount, Ptr<SceUInt32> pNumWaitThreads) {
     TRACY_FUNC(sceKernelCancelSema, semaId, setCount, pNumWaitThreads);
     return CALL_EXPORT(_sceKernelCancelSema, semaId, setCount, pNumWaitThreads);
 }
 
-EXPORT(int, sceKernelCancelTimer) {
-    TRACY_FUNC(sceKernelCancelTimer);
-    return UNIMPLEMENTED();
+EXPORT(SceInt32, sceKernelCancelTimer, SceUID timerId, Ptr<SceUInt32> pNumWaitThreads) {
+    TRACY_FUNC(sceKernelCancelTimer, timerId, pNumWaitThreads);
+    return CALL_EXPORT(_sceKernelCancelTimer, timerId, pNumWaitThreads);
 }
 
-EXPORT(int, sceKernelChangeCurrentThreadAttr) {
-    TRACY_FUNC(sceKernelChangeCurrentThreadAttr);
-    return UNIMPLEMENTED();
+EXPORT(int, sceKernelChangeCurrentThreadAttr, SceUInt clear_attr, SceUInt set_attr) {
+    TRACY_FUNC(sceKernelChangeCurrentThreadAttr, clear_attr, set_attr);
+    // A Vita takes only these, and thread info doesn't show a change to either
+    constexpr SceUInt32 CHANGEABLE_ATTRS = SCE_KERNEL_THREAD_ATTR_NOUSE_VFP | SCE_KERNEL_THREAD_ATTR_USER;
+    if ((clear_attr | set_attr) & ~CHANGEABLE_ATTRS)
+        return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ATTR);
+    return SCE_KERNEL_OK;
 }
 
 EXPORT(int, sceKernelCheckThreadStack) {
     TRACY_FUNC(sceKernelCheckThreadStack);
-    const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
-    int stack_size = read_sp(*thread->cpu) - (thread->stack.get());
-    if (stack_size < 0 || stack_size > thread->stack_size)
-        stack_size = 0;
-    return stack_size;
+    const ThreadStateRef thread = emuenv.kernel.get_thread(thread_id);
+    // The stack bounds are TLS slots 2 and 3, and an sp outside them gives 0
+    const int sp = static_cast<int>(thread->cpu->get_sp());
+    const int top = thread->tls_slot(TLS_SP_TOP);
+    const int bottom = thread->tls_slot(TLS_SP_BOTTOM);
+    if (top < sp || sp < bottom)
+        return 0;
+    return sp - bottom;
 }
 
 EXPORT(int, sceKernelCloseModule) {
@@ -1173,114 +1295,104 @@ EXPORT(int, sceKernelCloseModule) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(SceUID, sceKernelCreateCond, const char *pName, SceUInt32 attr, SceUID mutexId, const SceKernelCondOptParam *pOptParam) {
+EXPORT(SceUID, sceKernelCreateCond, Ptr<const char> pName, SceUInt32 attr, SceUID mutexId, Ptr<const SceKernelCondOptParam> pOptParam) {
     TRACY_FUNC(sceKernelCreateCond, pName, attr, mutexId, pOptParam);
     return CALL_EXPORT(_sceKernelCreateCond, pName, attr, mutexId, pOptParam);
 }
 
-EXPORT(int, sceKernelCreateEventFlag, const char *name, unsigned int attr, unsigned int flags, SceKernelEventFlagOptParam *opt) {
+EXPORT(int, sceKernelCreateEventFlag, Ptr<const char> name, unsigned int attr, unsigned int flags, Ptr<const SceKernelEventFlagOptParam> opt) {
     TRACY_FUNC(sceKernelCreateEventFlag, name, attr, flags, opt);
     return CALL_EXPORT(_sceKernelCreateEventFlag, name, attr, flags, opt);
 }
 
-EXPORT(int, sceKernelCreateLwCond, Ptr<SceKernelLwCondWork> workarea, const char *name, SceUInt attr, Ptr<SceKernelLwMutexWork> workarea_mutex, Ptr<SceKernelLwCondOptParam> opt_param) {
+EXPORT(int, sceKernelCreateLwCond, Ptr<SceKernelLwCondWork> workarea, Ptr<const char> name, SceUInt attr, Ptr<SceKernelLwMutexWork> workarea_mutex, Ptr<SceKernelLwCondOptParam> opt_param) {
     TRACY_FUNC(sceKernelCreateLwCond, workarea, name, attr, workarea_mutex, opt_param);
-    const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
+    const ThreadStateRef thread = emuenv.kernel.get_thread(thread_id);
 
-    Ptr<SceKernelCreateLwCond_opt> options = Ptr<SceKernelCreateLwCond_opt>(stack_alloc(*thread->cpu, sizeof(SceKernelCreateLwCond_opt)));
+    Ptr<SceKernelCreateLwCond_opt> options = Ptr<SceKernelCreateLwCond_opt>(thread->cpu->stack_alloc(sizeof(SceKernelCreateLwCond_opt)));
     options.get(emuenv.mem)->workarea_mutex = workarea_mutex;
     options.get(emuenv.mem)->opt_param = opt_param;
     int res = CALL_EXPORT(_sceKernelCreateLwCond, workarea, name, attr, options);
-    stack_free(*thread->cpu, sizeof(SceKernelCreateLwCond_opt));
+    thread->cpu->stack_free(sizeof(SceKernelCreateLwCond_opt));
     return res;
 }
 
-EXPORT(int, sceKernelCreateLwMutex, Ptr<SceKernelLwMutexWork> workarea, const char *name, SceUInt attr, int init_count, Ptr<SceKernelLwMutexOptParam> opt_param) {
+EXPORT(int, sceKernelCreateLwMutex, Ptr<SceKernelLwMutexWork> workarea, Ptr<const char> name, SceUInt attr, int init_count, Ptr<SceKernelLwMutexOptParam> opt_param) {
     TRACY_FUNC(sceKernelCreateLwMutex, workarea, name, attr, init_count, opt_param);
     return CALL_EXPORT(_sceKernelCreateLwMutex, workarea, name, attr, init_count, opt_param);
 }
 
-EXPORT(int, sceKernelCreateMsgPipe, const char *name, uint32_t type, uint32_t attr, SceSize bufSize, const SceKernelCreateMsgPipeOpt *opt) {
+EXPORT(SceUID, sceKernelCreateMsgPipeWithLR, Ptr<const char> name, SceUInt32 type, SceUInt32 attr, SceSize bufSize, Ptr<const SceKernelCreateMsgPipeOpt> opt, Address lr) {
+    TRACY_FUNC(sceKernelCreateMsgPipeWithLR, name, type, attr, bufSize, opt, lr);
+    // The size, option and return address go to the syscall in a block on the stack
+    const GuestStackAlloc block(*emuenv.kernel.get_thread(thread_id)->cpu, sizeof(SceKernelCreateMsgPipeWithLROpt));
+    *Ptr<SceKernelCreateMsgPipeWithLROpt>(block.address()).get(emuenv.mem) = { bufSize, opt, lr, 0 };
+    return CALL_EXPORT(_sceKernelCreateMsgPipeWithLR, name, type, attr, Ptr<const SceKernelCreateMsgPipeWithLROpt>(block.address()));
+}
+
+EXPORT(SceUID, sceKernelCreateMsgPipe, Ptr<const char> name, SceUInt32 type, SceUInt32 attr, SceSize bufSize, Ptr<const SceKernelCreateMsgPipeOpt> opt) {
     TRACY_FUNC(sceKernelCreateMsgPipe, name, type, attr, bufSize, opt);
-    return msgpipe_create(emuenv.kernel, export_name, name, thread_id, attr, bufSize);
+    return CALL_EXPORT(sceKernelCreateMsgPipeWithLR, name, type, attr, bufSize, opt, emuenv.kernel.get_thread(thread_id)->cpu->get_lr());
 }
 
-EXPORT(int, sceKernelCreateMsgPipeWithLR) {
-    TRACY_FUNC(sceKernelCreateMsgPipeWithLR);
-    return UNIMPLEMENTED();
-}
-
-EXPORT(int, sceKernelCreateMutex, const char *name, SceUInt attr, int init_count, SceKernelMutexOptParam *opt_param) {
+EXPORT(int, sceKernelCreateMutex, Ptr<const char> name, SceUInt attr, int init_count, Ptr<SceKernelMutexOptParam> opt_param) {
     TRACY_FUNC(sceKernelCreateMutex, name, attr, init_count, opt_param);
-    if (attr & SCE_KERNEL_MUTEX_ATTR_CEILING) {
-        STUBBED("priority ceiling feature is not supported");
-    }
-
-    SceUID uid;
-    if (auto error = mutex_create(&uid, emuenv.kernel, emuenv.mem, export_name, name, thread_id, attr, init_count, Ptr<SceKernelLwMutexWork>(0), SyncWeight::Heavy)) {
-        return error;
-    }
-    return uid;
+    return CALL_EXPORT(_sceKernelCreateMutex, name, attr, init_count, opt_param);
 }
 
-EXPORT(SceUID, sceKernelCreateRWLock, const char *name, SceUInt32 attr, SceKernelMutexOptParam *opt_param) {
+EXPORT(SceUID, sceKernelCreateRWLock, Ptr<const char> name, SceUInt32 attr, Ptr<const SceKernelMutexOptParam> opt_param) {
     TRACY_FUNC(sceKernelCreateRWLock, name, attr, opt_param);
     return CALL_EXPORT(_sceKernelCreateRWLock, name, attr, opt_param);
 }
 
-EXPORT(SceUID, sceKernelCreateSema, const char *name, SceUInt attr, int initVal, int maxVal, Ptr<SceKernelSemaOptParam> option) {
+EXPORT(SceUID, sceKernelCreateSema, Ptr<const char> name, SceUInt attr, int initVal, int maxVal, Ptr<SceKernelSemaOptParam> option) {
     TRACY_FUNC(sceKernelCreateSema, name, attr, initVal, maxVal, option);
-    const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
+    const ThreadStateRef thread = emuenv.kernel.get_thread(thread_id);
 
-    Ptr<SceKernelCreateSema_opt> options = Ptr<SceKernelCreateSema_opt>(stack_alloc(*thread->cpu, sizeof(SceKernelCreateSema_opt)));
+    Ptr<SceKernelCreateSema_opt> options = Ptr<SceKernelCreateSema_opt>(thread->cpu->stack_alloc(sizeof(SceKernelCreateSema_opt)));
     options.get(emuenv.mem)->maxVal = maxVal;
     options.get(emuenv.mem)->option = option;
     int res = CALL_EXPORT(_sceKernelCreateSema, name, attr, initVal, options);
-    stack_free(*thread->cpu, sizeof(SceKernelCreateSema_opt));
+    thread->cpu->stack_free(sizeof(SceKernelCreateSema_opt));
     return res;
 }
 
-EXPORT(int, sceKernelCreateSema_16XX, const char *name, SceUInt attr, int initVal, int maxVal, Ptr<SceKernelSemaOptParam> option) {
+EXPORT(int, sceKernelCreateSema_16XX, Ptr<const char> name, SceUInt attr, int initVal, int maxVal, Ptr<SceKernelSemaOptParam> option) {
     TRACY_FUNC(sceKernelCreateSema_16XX, name, attr, initVal, maxVal, option);
-    const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
+    const ThreadStateRef thread = emuenv.kernel.get_thread(thread_id);
 
-    Ptr<SceKernelCreateSema_opt> options = Ptr<SceKernelCreateSema_opt>(stack_alloc(*thread->cpu, sizeof(SceKernelCreateSema_opt)));
+    Ptr<SceKernelCreateSema_opt> options = Ptr<SceKernelCreateSema_opt>(thread->cpu->stack_alloc(sizeof(SceKernelCreateSema_opt)));
     options.get(emuenv.mem)->maxVal = maxVal;
     options.get(emuenv.mem)->option = option;
-    int res = CALL_EXPORT(_sceKernelCreateSema, name, attr, initVal, options);
-    stack_free(*thread->cpu, sizeof(SceKernelCreateSema_opt));
+    int res = CALL_EXPORT(_sceKernelCreateSema_16XX, name, attr, initVal, options);
+    thread->cpu->stack_free(sizeof(SceKernelCreateSema_opt));
     return res;
 }
 
-EXPORT(SceUID, sceKernelCreateSimpleEvent, const char *name, SceUInt32 attr, SceUInt32 init_pattern, const SceKernelSimpleEventOptParam *pOptParam) {
+EXPORT(SceUID, sceKernelCreateSimpleEvent, Ptr<const char> name, SceUInt32 attr, SceUInt32 init_pattern, Ptr<const SceKernelSimpleEventOptParam> pOptParam) {
     TRACY_FUNC(sceKernelCreateSimpleEvent, name, attr, init_pattern, pOptParam);
     return CALL_EXPORT(_sceKernelCreateSimpleEvent, name, attr, init_pattern, pOptParam);
 }
 
-EXPORT(SceUID, sceKernelCreateThread, const char *name, SceKernelThreadEntry entry, int init_priority, int stack_size, SceUInt attr, int cpu_affinity_mask, Ptr<SceKernelThreadOptParam> option) {
+EXPORT(SceUID, sceKernelCreateThread, Ptr<const char> name, SceKernelThreadEntry entry, int init_priority, int stack_size, SceUInt attr, int cpu_affinity_mask, Ptr<SceKernelThreadOptParam> option) {
     TRACY_FUNC(sceKernelCreateThread, name, entry, init_priority, stack_size, attr, cpu_affinity_mask, option);
-    const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
+    const ThreadStateRef thread = emuenv.kernel.get_thread(thread_id);
 
-    auto options = Ptr<SceKernelCreateThread_opt>(stack_alloc(*thread->cpu, sizeof(SceKernelCreateThread_opt))).get(emuenv.mem);
-    options->stack_size = stack_size;
-    options->attr = attr;
-    options->cpu_affinity_mask = cpu_affinity_mask;
-    options->option = option;
+    const auto options = Ptr<SceKernelCreateThread_opt>(thread->cpu->stack_alloc(sizeof(SceKernelCreateThread_opt)));
+    *options.get(emuenv.mem) = { .stack_size = stack_size, .attr = attr, .cpu_affinity_mask = cpu_affinity_mask, .option = option };
     SceUID res = CALL_EXPORT(sceKernelCreateThreadForUser, name, entry, init_priority, options);
-    stack_free(*thread->cpu, sizeof(SceKernelCreateThread_opt));
+    thread->cpu->stack_free(sizeof(SceKernelCreateThread_opt));
     return res;
 }
 
-EXPORT(SceUID, sceKernelCreateTimer, const char *name, SceUInt32 attr, const uint32_t *opt_params) {
+EXPORT(SceUID, sceKernelCreateTimer, Ptr<const char> name, SceUInt32 attr, Ptr<const uint32_t> opt_params) {
     TRACY_FUNC(sceKernelCreateTimer, name, attr, opt_params);
     return CALL_EXPORT(_sceKernelCreateTimer, name, attr, opt_params);
 }
 
 EXPORT(int, sceKernelDeleteLwCond, Ptr<SceKernelLwCondWork> workarea) {
     TRACY_FUNC(sceKernelDeleteLwCond, workarea);
-    SceUID lightweight_condition_id = workarea.get(emuenv.mem)->uid;
-
-    return condvar_delete(emuenv.kernel, export_name, thread_id, lightweight_condition_id, SyncWeight::Light);
+    return CALL_EXPORT(_sceKernelDeleteLwCond, workarea);
 }
 
 EXPORT(int, sceKernelDeleteLwMutex, Ptr<SceKernelLwMutexWork> workarea) {
@@ -1290,57 +1402,83 @@ EXPORT(int, sceKernelDeleteLwMutex, Ptr<SceKernelLwMutexWork> workarea) {
 
 EXPORT(int, sceKernelExitProcess, int res) {
     TRACY_FUNC(sceKernelExitProcess, res);
+    // Every thread stops at once, the caller too
     emuenv.kernel.request_process_exit(res);
     return SCE_KERNEL_OK;
 }
 
+// Puts the size word of an info in a block on the caller's stack, as the user library does for the
+// syscall of an info call, 0 without an info. False when the size word can't be read or the block
+// can't be written.
+template <typename T>
+static bool write_info_size_block(const MemState &mem, Ptr<T> info, const GuestStackAlloc &block) {
+    SceKernelInfoSizeOpt opt{};
+    if (info && !copy_from_guest(mem, &opt.size, info.address(), sizeof(opt.size)))
+        return false;
+    return copy_to_guest(mem, block.address(), &opt, sizeof(opt));
+}
+
 EXPORT(SceInt32, sceKernelGetCallbackInfo, SceUID callbackId, Ptr<SceKernelCallbackInfo> pInfo) {
     TRACY_FUNC(sceKernelGetCallbackInfo, callbackId, pInfo);
-    return CALL_EXPORT(_sceKernelGetCallbackInfo, callbackId, pInfo.get(emuenv.mem));
+    const GuestStackAlloc block(*emuenv.kernel.get_thread(thread_id)->cpu, sizeof(SceKernelInfoSizeOpt));
+    if (!write_info_size_block(emuenv.mem, pInfo, block))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    return CALL_EXPORT(_sceKernelGetCallbackInfo, callbackId, pInfo, Ptr<const SceKernelInfoSizeOpt>(block.address()));
 }
 
 EXPORT(SceInt32, sceKernelGetCondInfo, SceUID condId, Ptr<SceKernelCondInfo> pInfo) {
     TRACY_FUNC(sceKernelGetCondInfo, condId, pInfo);
-    return CALL_EXPORT(_sceKernelGetCondInfo, condId, pInfo);
+    const GuestStackAlloc block(*emuenv.kernel.get_thread(thread_id)->cpu, sizeof(SceKernelInfoSizeOpt));
+    if (!write_info_size_block(emuenv.mem, pInfo, block))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    return CALL_EXPORT(_sceKernelGetCondInfo, condId, pInfo, Ptr<const SceKernelInfoSizeOpt>(block.address()));
 }
 
 EXPORT(int, sceKernelGetCurrentThreadVfpException) {
     TRACY_FUNC(sceKernelGetCurrentThreadVfpException);
-    return emuenv.kernel.get_thread(thread_id)->tls.get_ptr<int>().get(emuenv.mem)[TLS_VFP_EXCEPTION];
+    return emuenv.kernel.get_thread(thread_id)->tls_slot(TLS_VFP_EXCEPTION);
 }
 
 EXPORT(SceInt32, sceKernelGetEventFlagInfo, SceUID evfId, Ptr<SceKernelEventFlagInfo> pInfo) {
     TRACY_FUNC(sceKernelGetEventFlagInfo, evfId, pInfo);
-    return CALL_EXPORT(_sceKernelGetEventFlagInfo, evfId, pInfo);
+    const GuestStackAlloc block(*emuenv.kernel.get_thread(thread_id)->cpu, sizeof(SceKernelInfoSizeOpt));
+    if (!write_info_size_block(emuenv.mem, pInfo, block))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    return CALL_EXPORT(_sceKernelGetEventFlagInfo, evfId, pInfo, Ptr<const SceKernelInfoSizeOpt>(block.address()));
 }
 
-EXPORT(int, sceKernelGetEventInfo) {
-    TRACY_FUNC(sceKernelGetEventInfo);
-    return UNIMPLEMENTED();
+EXPORT(SceInt32, sceKernelGetEventInfo, SceUID eventId, Ptr<SceKernelEventInfo> pInfo) {
+    TRACY_FUNC(sceKernelGetEventInfo, eventId, pInfo);
+    const GuestStackAlloc block(*emuenv.kernel.get_thread(thread_id)->cpu, sizeof(SceKernelInfoSizeOpt));
+    if (!write_info_size_block(emuenv.mem, pInfo, block))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    return CALL_EXPORT(_sceKernelGetEventInfo, eventId, pInfo, Ptr<const SceKernelInfoSizeOpt>(block.address()));
 }
 
-EXPORT(SceInt32, sceKernelGetEventPattern, SceUID event_id, SceUInt32 *get_pattern) {
+EXPORT(SceInt32, sceKernelGetEventPattern, SceUID event_id, Ptr<SceUInt32> get_pattern) {
     TRACY_FUNC(sceKernelGetEventPattern, event_id, get_pattern);
     return CALL_EXPORT(_sceKernelGetEventPattern, event_id, get_pattern);
 }
 
-EXPORT(int, sceKernelGetLwCondInfo) {
-    TRACY_FUNC(sceKernelGetLwCondInfo);
-    return UNIMPLEMENTED();
+EXPORT(SceInt32, sceKernelGetLwCondInfo, Ptr<SceKernelLwCondWork> workarea, Ptr<SceKernelLwCondInfo> pInfo) {
+    TRACY_FUNC(sceKernelGetLwCondInfo, workarea, pInfo);
+    return CALL_EXPORT(_sceKernelGetLwCondInfo, workarea, pInfo);
 }
 
-EXPORT(int, sceKernelGetLwCondInfoById) {
-    TRACY_FUNC(sceKernelGetLwCondInfoById);
-    return UNIMPLEMENTED();
+EXPORT(SceInt32, sceKernelGetLwCondInfoById, SceUID lwCondId, Ptr<SceKernelLwCondInfo> pInfo) {
+    TRACY_FUNC(sceKernelGetLwCondInfoById, lwCondId, pInfo);
+    const GuestStackAlloc block(*emuenv.kernel.get_thread(thread_id)->cpu, sizeof(SceKernelInfoSizeOpt));
+    if (!write_info_size_block(emuenv.mem, pInfo, block))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    return CALL_EXPORT(_sceKernelGetLwCondInfoById, lwCondId, pInfo, Ptr<const SceKernelInfoSizeOpt>(block.address()));
 }
 
 EXPORT(int, sceKernelGetLwMutexInfoById, SceUID lightweight_mutex_id, Ptr<SceKernelLwMutexInfo> info) {
     TRACY_FUNC(sceKernelGetLwMutexInfoById, lightweight_mutex_id, info);
-    SceSize size = 0;
-    if (info) {
-        size = info.get(emuenv.mem)->size;
-    }
-    return CALL_EXPORT(_sceKernelGetLwMutexInfoById, lightweight_mutex_id, info, size);
+    const GuestStackAlloc block(*emuenv.kernel.get_thread(thread_id)->cpu, sizeof(SceKernelInfoSizeOpt));
+    if (!write_info_size_block(emuenv.mem, info, block))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    return CALL_EXPORT(_sceKernelGetLwMutexInfoById, lightweight_mutex_id, info, Ptr<const SceKernelInfoSizeOpt>(block.address()));
 }
 
 EXPORT(int, sceKernelGetLwMutexInfo, Ptr<SceKernelLwMutexWork> workarea, Ptr<SceKernelLwMutexInfo> info) {
@@ -1348,25 +1486,33 @@ EXPORT(int, sceKernelGetLwMutexInfo, Ptr<SceKernelLwMutexWork> workarea, Ptr<Sce
     return CALL_EXPORT(sceKernelGetLwMutexInfoById, workarea.get(emuenv.mem)->uid, info);
 }
 
-EXPORT(int, sceKernelGetModuleInfoByAddr, Ptr<void> addr, SceKernelModuleInfo *info) {
+EXPORT(int, sceKernelGetModuleInfoByAddr, Ptr<void> addr, Ptr<SceKernelModuleInfo> info) {
     TRACY_FUNC(sceKernelGetModuleInfoByAddr, addr, info);
     const auto mod = emuenv.kernel.find_module_by_addr(addr.address());
     if (mod) {
-        *info = *mod;
+        // An info the app can't write fails the call like sceKernelGetModuleInfo
+        if (!copy_to_guest(emuenv.mem, info.address(), &*mod, sizeof(SceKernelModuleInfo)))
+            return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
         return SCE_KERNEL_OK;
     }
 
     return RET_ERROR(SCE_KERNEL_ERROR_MODULEMGR_NOENT);
 }
 
-EXPORT(int, sceKernelGetMsgPipeInfo) {
-    TRACY_FUNC(sceKernelGetMsgPipeInfo);
-    return UNIMPLEMENTED();
+EXPORT(SceInt32, sceKernelGetMsgPipeInfo, SceUID msgPipeId, Ptr<SceKernelMppInfo> pInfo) {
+    TRACY_FUNC(sceKernelGetMsgPipeInfo, msgPipeId, pInfo);
+    const GuestStackAlloc block(*emuenv.kernel.get_thread(thread_id)->cpu, sizeof(SceKernelInfoSizeOpt));
+    if (!write_info_size_block(emuenv.mem, pInfo, block))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    return CALL_EXPORT(_sceKernelGetMsgPipeInfo, msgPipeId, pInfo, Ptr<const SceKernelInfoSizeOpt>(block.address()));
 }
 
-EXPORT(int, sceKernelGetMutexInfo, SceUID mutexId, SceKernelMutexInfo *info) {
+EXPORT(int, sceKernelGetMutexInfo, SceUID mutexId, Ptr<SceKernelMutexInfo> info) {
     TRACY_FUNC(sceKernelGetMutexInfo, mutexId, info);
-    return CALL_EXPORT(_sceKernelGetMutexInfo, mutexId, info);
+    const GuestStackAlloc block(*emuenv.kernel.get_thread(thread_id)->cpu, sizeof(SceKernelInfoSizeOpt));
+    if (!write_info_size_block(emuenv.mem, info, block))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    return CALL_EXPORT(_sceKernelGetMutexInfo, mutexId, info, Ptr<const SceKernelInfoSizeOpt>(block.address()));
 }
 
 EXPORT(int, sceKernelGetOpenPsId) {
@@ -1381,45 +1527,62 @@ EXPORT(int, sceKernelGetPMUSERENR) {
 
 EXPORT(int, sceKernelGetProcessTime, SceUInt64 *time) {
     TRACY_FUNC(sceKernelGetProcessTime, time);
-    if (time) {
-        *time = rtc_get_ticks(emuenv.kernel.base_tick.tick) - emuenv.kernel.start_tick;
-    }
+    if (!time)
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    *time = emuenv.kernel.process_time();
     return 0;
 }
 
 EXPORT(SceUInt32, sceKernelGetProcessTimeLow) {
     TRACY_FUNC(sceKernelGetProcessTimeLow);
-    return static_cast<SceUInt32>(rtc_get_ticks(emuenv.kernel.base_tick.tick) - emuenv.kernel.start_tick);
+    return static_cast<SceUInt32>(emuenv.kernel.process_time());
 }
 
 EXPORT(SceUInt64, sceKernelGetProcessTimeWide) {
     TRACY_FUNC(sceKernelGetProcessTimeWide);
-    return rtc_get_ticks(emuenv.kernel.base_tick.tick) - emuenv.kernel.start_tick;
+    return emuenv.kernel.process_time();
 }
 
-EXPORT(int, sceKernelGetRWLockInfo, SceUID rwlockId, SceKernelRWLockInfo *info) {
+EXPORT(int, sceKernelGetRWLockInfo, SceUID rwlockId, Ptr<SceKernelRWLockInfo> info) {
     TRACY_FUNC(sceKernelGetRWLockInfo, rwlockId, info);
-    return CALL_EXPORT(_sceKernelGetRWLockInfo, rwlockId, info);
+    const GuestStackAlloc block(*emuenv.kernel.get_thread(thread_id)->cpu, sizeof(SceKernelInfoSizeOpt));
+    if (!write_info_size_block(emuenv.mem, info, block))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    return CALL_EXPORT(_sceKernelGetRWLockInfo, rwlockId, info, Ptr<const SceKernelInfoSizeOpt>(block.address()));
 }
 
 EXPORT(SceInt32, sceKernelGetSemaInfo, SceUID semaId, Ptr<SceKernelSemaInfo> pInfo) {
     TRACY_FUNC(sceKernelGetSemaInfo, semaId, pInfo);
-    return CALL_EXPORT(_sceKernelGetSemaInfo, semaId, pInfo);
+    const GuestStackAlloc block(*emuenv.kernel.get_thread(thread_id)->cpu, sizeof(SceKernelInfoSizeOpt));
+    if (!write_info_size_block(emuenv.mem, pInfo, block))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    return CALL_EXPORT(_sceKernelGetSemaInfo, semaId, pInfo, Ptr<const SceKernelInfoSizeOpt>(block.address()));
 }
 
-EXPORT(int, sceKernelGetSystemInfo) {
-    TRACY_FUNC(sceKernelGetSystemInfo);
-    return UNIMPLEMENTED();
+EXPORT(SceInt32, sceKernelGetSystemInfo, Ptr<SceKernelSystemInfo> pInfo) {
+    TRACY_FUNC(sceKernelGetSystemInfo, pInfo);
+    const GuestStackAlloc block(*emuenv.kernel.get_thread(thread_id)->cpu, sizeof(SceKernelInfoSizeOpt));
+    if (!write_info_size_block(emuenv.mem, pInfo, block))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    return CALL_EXPORT(_sceKernelGetSystemInfo, pInfo, Ptr<const SceKernelInfoSizeOpt>(block.address()));
 }
 
-EXPORT(int, sceKernelGetSystemTime) {
-    TRACY_FUNC(sceKernelGetSystemTime);
-    return UNIMPLEMENTED();
+EXPORT(int, sceKernelGetSystemTime, Ptr<SceKernelSysClock> time) {
+    TRACY_FUNC(sceKernelGetSystemTime, time);
+    return CALL_EXPORT(_sceKernelGetSystemTime, time);
 }
 
 EXPORT(Ptr<Ptr<void>>, sceKernelGetTLSAddr, int key) {
     TRACY_FUNC(sceKernelGetTLSAddr, key);
     return emuenv.kernel.get_thread_tls_addr(emuenv.mem, thread_id, key);
+}
+
+// libkernel's sceKernelGetThreadTLSAddr
+EXPORT(Ptr<Ptr<void>>, SceLibKernel_35D20E49, SceUID thid, int key) {
+    TRACY_FUNC(SceLibKernel_35D20E49, thid, key);
+    if (thid == 0 || thid == emuenv.kernel.get_thread(thread_id)->tls_slot(TLS_THREAD_ID))
+        thid = thread_id;
+    return emuenv.kernel.get_thread_tls_addr(emuenv.mem, thid, key);
 }
 
 EXPORT(int, sceKernelGetThreadContextForVM, SceUID threadId, Ptr<SceKernelThreadCpuRegisterInfo> pCpuRegisterInfo, Ptr<SceKernelThreadVfpRegisterInfo> pVfpRegisterInfo) {
@@ -1429,26 +1592,12 @@ EXPORT(int, sceKernelGetThreadContextForVM, SceUID threadId, Ptr<SceKernelThread
 
 EXPORT(SceInt32, sceKernelGetThreadCpuAffinityMask2, SceUID thid) {
     TRACY_FUNC(sceKernelGetThreadCpuAffinityMask2, thid);
-    const SceInt32 affinity = CALL_EXPORT(_sceKernelGetThreadCpuAffinityMask, thid);
-
-    // I guess the difference between this function and sceKernelGetThreadCpuAffinityMask
-    // is that if the result is SCE_KERNEL_THREAD_CPU_AFFINITY_MASK_DEFAULT (=0)
-    // it gets converted into its real affinity (SCE_KERNEL_CPU_MASK_USER_ALL)
-    // either way without this dragon quest builder does not boot
-    if (affinity == SCE_KERNEL_THREAD_CPU_AFFINITY_MASK_DEFAULT)
-        return SCE_KERNEL_CPU_MASK_USER_ALL;
-
-    return affinity;
+    return CALL_EXPORT(_sceKernelGetThreadCpuAffinityMask, thid);
 }
 
 EXPORT(SceInt32, sceKernelGetThreadCurrentPriority) {
     TRACY_FUNC(sceKernelGetThreadCurrentPriority);
-    const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
-
-    if (!thread)
-        return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
-
-    return thread->priority;
+    return emuenv.kernel.get_thread(thread_id)->tls_slot(TLS_CURRENT_PRIORITY);
 }
 
 EXPORT(int, sceKernelGetThreadEventInfo) {
@@ -1456,123 +1605,199 @@ EXPORT(int, sceKernelGetThreadEventInfo) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, sceKernelGetThreadExitStatus, SceUID thid, SceInt32 *pExitStatus) {
+EXPORT(int, sceKernelGetThreadExitStatus, SceUID thid, Ptr<SceInt32> pExitStatus) {
     TRACY_FUNC(sceKernelGetThreadExitStatus, thid, pExitStatus);
-    const ThreadStatePtr thread = emuenv.kernel.get_thread(thid ? thid : thread_id);
-    if (!thread) {
-        return SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID;
-    }
-    if (thread->status != ThreadStatus::dormant) {
-        return SCE_KERNEL_ERROR_NOT_DORMANT;
-    }
-    if (pExitStatus) {
-        *pExitStatus = thread->returned_value;
-    }
-    return 0;
+    return CALL_EXPORT(_sceKernelGetThreadExitStatus, thid, pExitStatus);
 }
 
 EXPORT(int, sceKernelGetThreadId) {
     TRACY_FUNC(sceKernelGetThreadId);
-    return thread_id;
+    return emuenv.kernel.get_thread(thread_id)->tls_slot(TLS_THREAD_ID);
 }
 
 EXPORT(SceInt32, sceKernelGetThreadInfo, SceUID threadId, Ptr<SceKernelThreadInfo> pInfo) {
     TRACY_FUNC(sceKernelGetThreadInfo, threadId, pInfo);
-    return CALL_EXPORT(_sceKernelGetThreadInfo, threadId, pInfo);
+    const GuestStackAlloc block(*emuenv.kernel.get_thread(thread_id)->cpu, sizeof(SceKernelInfoSizeOpt));
+    if (!write_info_size_block(emuenv.mem, pInfo, block))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    return CALL_EXPORT(_sceKernelGetThreadInfo, threadId, pInfo, Ptr<const SceKernelInfoSizeOpt>(block.address()));
 }
 
-EXPORT(int, sceKernelGetThreadRunStatus) {
-    TRACY_FUNC(sceKernelGetThreadRunStatus);
-    return UNIMPLEMENTED();
+EXPORT(SceInt32, sceKernelGetThreadRunStatus, SceKernelThreadRunStatus *status) {
+    TRACY_FUNC(sceKernelGetThreadRunStatus, status);
+    // The kernel gets the size apart, 0 without a struct
+    const SceSize size = status ? status->size : 0;
+    return CALL_EXPORT(_sceKernelGetThreadRunStatus, status, &size);
 }
 
-EXPORT(int, sceKernelGetTimerBase, SceUID timer_handle, SceKernelSysClock *time) {
+EXPORT(SceInt32, sceKernelGetTimerBase, SceUID timer_handle, Ptr<SceKernelSysClock> time) {
     TRACY_FUNC(sceKernelGetTimerBase, timer_handle, time);
-    const TimerPtr timer_info = lock_and_find(timer_handle, emuenv.kernel.timers, emuenv.kernel.mutex);
-
-    if (!timer_info)
-        return SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID;
-
-    *time = timer_info->time;
-
-    return 0;
+    return CALL_EXPORT(_sceKernelGetTimerBase, timer_handle, time);
 }
 
-EXPORT(int, sceKernelGetTimerEventRemainingTime) {
-    TRACY_FUNC(sceKernelGetTimerEventRemainingTime);
-    return UNIMPLEMENTED();
+EXPORT(SceInt32, sceKernelGetTimerEventRemainingTime, SceUID timer_handle, Ptr<SceKernelSysClock> time) {
+    TRACY_FUNC(sceKernelGetTimerEventRemainingTime, timer_handle, time);
+    return CALL_EXPORT(_sceKernelGetTimerEventRemainingTime, timer_handle, time);
 }
 
-EXPORT(int, sceKernelGetTimerInfo) {
-    TRACY_FUNC(sceKernelGetTimerInfo);
-    return UNIMPLEMENTED();
+EXPORT(SceInt32, sceKernelGetTimerInfo, SceUID timer_handle, Ptr<SceKernelTimerInfo> pInfo) {
+    TRACY_FUNC(sceKernelGetTimerInfo, timer_handle, pInfo);
+    const GuestStackAlloc block(*emuenv.kernel.get_thread(thread_id)->cpu, sizeof(SceKernelInfoSizeOpt));
+    if (!write_info_size_block(emuenv.mem, pInfo, block))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    return CALL_EXPORT(_sceKernelGetTimerInfo, timer_handle, pInfo, Ptr<const SceKernelInfoSizeOpt>(block.address()));
 }
 
-EXPORT(int, sceKernelGetTimerTime, SceUID timer_handle, SceKernelSysClock *time) {
+EXPORT(SceInt32, sceKernelGetTimerTime, SceUID timer_handle, Ptr<SceKernelSysClock> time) {
     TRACY_FUNC(sceKernelGetTimerTime, timer_handle, time);
-    const TimerPtr timer_info = lock_and_find(timer_handle, emuenv.kernel.timers, emuenv.kernel.mutex);
-
-    if (!timer_info)
-        return SCE_KERNEL_ERROR_UNKNOWN_TIMER_ID;
-
-    *time = get_current_time() - timer_info->time;
-
-    return 0;
+    return CALL_EXPORT(_sceKernelGetTimerTime, timer_handle, time);
 }
 
-EXPORT(SceUID, sceKernelLoadModule, char *path, int flags, SceKernelLMOption *option) {
+EXPORT(SceUID, sceKernelLoadModule, Ptr<const char> path, int flags, Ptr<const SceKernelLMOption> option) {
     TRACY_FUNC(sceKernelLoadModule, path, flags, option);
     return CALL_EXPORT(_sceKernelLoadModule, path, flags, option);
 }
 
-EXPORT(SceUID, sceKernelLoadStartModule, const char *moduleFileName, SceSize args, Ptr<const void> argp, SceUInt32 flags, const SceKernelLMOption *pOpt, int *pRes) {
+EXPORT(SceUID, sceKernelLoadStartModule, Ptr<const char> moduleFileName, SceSize args, Ptr<const void> argp, SceUInt32 flags, Ptr<const void> pOpt, Ptr<SceInt32> pRes) {
     TRACY_FUNC(sceKernelLoadStartModule, moduleFileName, args, argp, flags, pOpt, pRes);
-    return CALL_EXPORT(_sceKernelLoadStartModule, moduleFileName, args, argp, flags, pOpt, pRes);
+    // libkernel passes the arguments after argp in a block on the caller's stack
+    const GuestStackAlloc block(*emuenv.kernel.get_thread(thread_id)->cpu, sizeof(SceKernelModuleCall_opt));
+    *Ptr<SceKernelModuleCall_opt>(block.address()).get(emuenv.mem) = { flags, pOpt, pRes, 0 };
+    return CALL_EXPORT(_sceKernelLoadStartModule, moduleFileName, args, argp, Ptr<const SceKernelModuleCall_opt>(block.address()));
 }
 
-EXPORT(int, sceKernelLockLwMutex, Ptr<SceKernelLwMutexWork> workarea, int lock_count, unsigned int *ptimeout) {
+// Takes a lightweight mutex in its work area for caller, or returns why the user library can't.
+static SceInt32 take_lw_mutex(const MemState &mem, Ptr<SceKernelLwMutexWork> workarea, SceUID caller, SceInt32 count) {
+    // The atomics need the words aligned
+    if (workarea.address() % 4 || !is_valid_addr_len(mem, workarea.address(), sizeof(SceKernelLwMutexWork)))
+        return SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS;
+    SceKernelLwMutexWork &work = *workarea.get(mem);
+    const SceUInt32 attr = work.attr;
+    if (work.uid <= 0)
+        return SCE_KERNEL_ERROR_UNKNOWN_LW_MUTEX_ID;
+    if (count <= 0)
+        return SCE_KERNEL_ERROR_ILLEGAL_COUNT;
+    SceUInt32 owner = std::atomic_ref(work.owner).load();
+    if (owner == 0) {
+        if (!(attr & SCE_KERNEL_MUTEX_ATTR_RECURSIVE) && count != 1)
+            return SCE_KERNEL_ERROR_ILLEGAL_COUNT;
+        if (!std::atomic_ref(work.owner).compare_exchange_strong(owner, static_cast<SceUInt32>(caller)))
+            return SCE_KERNEL_ERROR_LW_MUTEX_FAILED_TO_OWN;
+        std::atomic_ref(work.lockCount).store(static_cast<SceUInt32>(count));
+        return SCE_KERNEL_OK;
+    }
+    if (owner != static_cast<SceUInt32>(caller))
+        return SCE_KERNEL_ERROR_LW_MUTEX_FAILED_TO_OWN;
+    if (!(attr & SCE_KERNEL_MUTEX_ATTR_RECURSIVE))
+        return SCE_KERNEL_ERROR_LW_MUTEX_RECURSIVE;
+    // The count wraps past the maximum, and a lock whose true sum isn't above 0 fails
+    const SceInt64 sum = static_cast<SceInt64>(static_cast<SceInt32>(std::atomic_ref(work.lockCount).load())) + count;
+    if (sum <= 0)
+        return SCE_KERNEL_ERROR_LW_MUTEX_LOCK_OVF;
+    std::atomic_ref(work.lockCount).store(static_cast<SceUInt32>(sum));
+    return SCE_KERNEL_OK;
+}
+
+// The registers the user library's lock pushes, which stay on the caller's stack during the syscall
+constexpr size_t LW_MUTEX_LOCK_FRAME_SIZE = 16;
+
+// Takes a lightweight mutex in its work area, or locks it with the syscall if that fails.
+static SceInt32 lock_lw_mutex(EmuEnvState &emuenv, const char *export_name, SceUID thread_id, Ptr<SceKernelLwMutexWork> workarea, SceInt32 lock_count, Ptr<SceUInt32> ptimeout, bool callbacks) {
+    const ThreadStateRef thread = emuenv.kernel.get_thread(thread_id);
+    if (thread->tls_slot(TLS_LWMUTEX_NO_WAIT) != 0)
+        return RET_ERROR(SCE_KERNEL_ERROR_CAN_NOT_WAIT);
+    const SceInt32 taken = take_lw_mutex(emuenv.mem, workarea, thread_id, lock_count);
+    if (taken >= 0)
+        return taken;
+    const GuestStackAlloc frame(*thread->cpu, LW_MUTEX_LOCK_FRAME_SIZE);
+    return CALL_EXPORT(_sceKernelLockLwMutex, workarea, lock_count, ptimeout, callbacks);
+}
+
+// Frees a lightweight mutex in its work area, or unlocks it with the syscall.
+static SceInt32 unlock_lw_mutex(EmuEnvState &emuenv, const char *export_name, SceUID thread_id, Ptr<SceKernelLwMutexWork> workarea, SceInt32 unlock_count) {
+    // The atomics need the words aligned
+    if (workarea.address() % 8 || !is_valid_addr_len(emuenv.mem, workarea.address(), sizeof(SceKernelLwMutexWork)))
+        return SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS;
+    SceKernelLwMutexWork &work = *workarea.get(emuenv.mem);
+    if (unlock_count <= 0 || work.uid <= 0)
+        return CALL_EXPORT(_sceKernelUnlockLwMutex, workarea, unlock_count);
+    if (!(work.attr & SCE_KERNEL_MUTEX_ATTR_RECURSIVE) && unlock_count != 1)
+        return SCE_KERNEL_ERROR_ILLEGAL_COUNT;
+    if (std::atomic_ref(work.owner).load() != static_cast<SceUInt32>(thread_id))
+        return SCE_KERNEL_ERROR_LW_MUTEX_NOT_OWNED;
+    const SceUInt32 held = std::atomic_ref(work.lockCount).load();
+    if (unlock_count > static_cast<SceInt32>(held))
+        return SCE_KERNEL_ERROR_LW_MUTEX_UNLOCK_UDF;
+    const SceInt32 left = static_cast<SceInt32>(held) - unlock_count;
+    std::atomic_ref(work.lockCount).store(static_cast<SceUInt32>(left));
+    if (left > 0)
+        return SCE_KERNEL_OK;
+    // The owner and the wait count are cleared together only while no thread waits
+    const std::atomic_ref<std::uint64_t> words = lw_owner_and_waits(work);
+    std::uint64_t old = words.load();
+    while (true) {
+        if (old >> 32) {
+            std::atomic_ref(work.lockCount).store(held);
+            return CALL_EXPORT(_sceKernelUnlockLwMutex, workarea, unlock_count);
+        }
+        if (words.compare_exchange_weak(old, 0))
+            return SCE_KERNEL_OK;
+    }
+}
+
+EXPORT(int, sceKernelLockLwMutex, Ptr<SceKernelLwMutexWork> workarea, int lock_count, Ptr<SceUInt32> ptimeout) {
     TRACY_FUNC(sceKernelLockLwMutex, workarea, lock_count, ptimeout);
-    return CALL_EXPORT(_sceKernelLockLwMutex, workarea, lock_count, ptimeout);
+    return lock_lw_mutex(emuenv, export_name, thread_id, workarea, lock_count, ptimeout, false);
 }
 
-EXPORT(int, sceKernelLockLwMutex_0, Ptr<SceKernelLwMutexWork> workarea, int lock_count, unsigned int *ptimeout) {
+EXPORT(int, sceKernelLockLwMutex_0, Ptr<SceKernelLwMutexWork> workarea, int lock_count, Ptr<SceUInt32> ptimeout) {
     TRACY_FUNC(sceKernelLockLwMutex_0, workarea, lock_count, ptimeout);
-    return CALL_EXPORT(_sceKernelLockLwMutex, workarea, lock_count, ptimeout);
+    return CALL_EXPORT(sceKernelLockLwMutex, workarea, lock_count, ptimeout);
 }
 
-EXPORT(int, sceKernelLockLwMutexCB, Ptr<SceKernelLwMutexWork> workarea, int lock_count, unsigned int *ptimeout) {
+EXPORT(int, sceKernelLockLwMutexCB, Ptr<SceKernelLwMutexWork> workarea, int lock_count, Ptr<SceUInt32> ptimeout) {
     TRACY_FUNC(sceKernelLockLwMutexCB, workarea, lock_count, ptimeout);
-    process_callbacks(emuenv.kernel, thread_id);
-    return CALL_EXPORT(_sceKernelLockLwMutex, workarea, lock_count, ptimeout);
+    return lock_lw_mutex(emuenv, export_name, thread_id, workarea, lock_count, ptimeout, true);
 }
 
-EXPORT(int, sceKernelLockMutex, SceUID mutexid, int lock_count, unsigned int *timeout) {
+EXPORT(int, sceKernelLockLwMutexCB_0, Ptr<SceKernelLwMutexWork> workarea, int lock_count, Ptr<SceUInt32> ptimeout) {
+    TRACY_FUNC(sceKernelLockLwMutexCB_0, workarea, lock_count, ptimeout);
+    return CALL_EXPORT(sceKernelLockLwMutexCB, workarea, lock_count, ptimeout);
+}
+
+EXPORT(int, sceKernelLockMutex, SceUID mutexid, int lock_count, Ptr<SceUInt32> timeout) {
     TRACY_FUNC(sceKernelLockMutex, mutexid, lock_count, timeout);
+    const GuestStackAlloc frame(*emuenv.kernel.get_thread(thread_id)->cpu, FORWARD_FRAME_SIZE);
     return CALL_EXPORT(_sceKernelLockMutex, mutexid, lock_count, timeout);
 }
 
-EXPORT(SceInt32, sceKernelLockMutexCB, SceUID mutexId, SceInt32 lockCount, SceUInt32 *pTimeout) {
+EXPORT(SceInt32, sceKernelLockMutexCB, SceUID mutexId, SceInt32 lockCount, Ptr<SceUInt32> pTimeout) {
     TRACY_FUNC(sceKernelLockMutexCB, mutexId, lockCount, pTimeout);
+    const GuestStackAlloc frame(*emuenv.kernel.get_thread(thread_id)->cpu, FORWARD_FRAME_SIZE);
     return CALL_EXPORT(_sceKernelLockMutexCB, mutexId, lockCount, pTimeout);
 }
 
-EXPORT(SceInt32, sceKernelLockReadRWLock, SceUID lock_id, SceUInt32 *timeout) {
+EXPORT(SceInt32, sceKernelLockReadRWLock, SceUID lock_id, Ptr<SceUInt32> timeout) {
     TRACY_FUNC(sceKernelLockReadRWLock, lock_id, timeout);
+    const GuestStackAlloc frame(*emuenv.kernel.get_thread(thread_id)->cpu, FORWARD_FRAME_SIZE);
     return CALL_EXPORT(_sceKernelLockReadRWLock, lock_id, timeout);
 }
 
-EXPORT(SceInt32, sceKernelLockReadRWLockCB, SceUID lock_id, SceUInt32 *timeout) {
+EXPORT(SceInt32, sceKernelLockReadRWLockCB, SceUID lock_id, Ptr<SceUInt32> timeout) {
     TRACY_FUNC(sceKernelLockReadRWLockCB, lock_id, timeout);
+    const GuestStackAlloc frame(*emuenv.kernel.get_thread(thread_id)->cpu, FORWARD_FRAME_SIZE);
     return CALL_EXPORT(_sceKernelLockReadRWLockCB, lock_id, timeout);
 }
 
-EXPORT(SceInt32, sceKernelLockWriteRWLock, SceUID lock_id, SceUInt32 *timeout) {
+EXPORT(SceInt32, sceKernelLockWriteRWLock, SceUID lock_id, Ptr<SceUInt32> timeout) {
     TRACY_FUNC(sceKernelLockWriteRWLock, lock_id, timeout);
+    const GuestStackAlloc frame(*emuenv.kernel.get_thread(thread_id)->cpu, FORWARD_FRAME_SIZE);
     return CALL_EXPORT(_sceKernelLockWriteRWLock, lock_id, timeout);
 }
 
-EXPORT(SceInt32, sceKernelLockWriteRWLockCB, SceUID lock_id, SceUInt32 *timeout) {
+EXPORT(SceInt32, sceKernelLockWriteRWLockCB, SceUID lock_id, Ptr<SceUInt32> timeout) {
     TRACY_FUNC(sceKernelLockWriteRWLockCB, lock_id, timeout);
+    const GuestStackAlloc frame(*emuenv.kernel.get_thread(thread_id)->cpu, FORWARD_FRAME_SIZE);
     return CALL_EXPORT(_sceKernelLockWriteRWLockCB, lock_id, timeout);
 }
 
@@ -1586,12 +1811,12 @@ EXPORT(int, sceKernelPMonThreadGetCounter) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(SceInt32, sceKernelPollEvent, SceUID event_id, SceUInt32 bit_pattern, SceUInt32 *result_pattern, SceUInt64 *user_data) {
+EXPORT(SceInt32, sceKernelPollEvent, SceUID event_id, SceUInt32 bit_pattern, Ptr<SceUInt32> result_pattern, Ptr<SceUInt64> user_data) {
     TRACY_FUNC(sceKernelPollEvent, event_id, bit_pattern, result_pattern, user_data);
     return CALL_EXPORT(_sceKernelPollEvent, event_id, bit_pattern, result_pattern, user_data);
 }
 
-EXPORT(int, sceKernelPollEventFlag, SceUID event_id, unsigned int flags, unsigned int wait, unsigned int *outBits) {
+EXPORT(int, sceKernelPollEventFlag, SceUID event_id, unsigned int flags, unsigned int wait, Ptr<unsigned int> outBits) {
     TRACY_FUNC(sceKernelPollEventFlag, event_id, flags, wait, outBits);
     return CALL_EXPORT(_sceKernelPollEventFlag, event_id, flags, wait, outBits);
 }
@@ -1601,40 +1826,45 @@ EXPORT(int, sceKernelPrintBacktrace) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, sceKernelPulseEventWithNotifyCallback) {
-    TRACY_FUNC(sceKernelPulseEventWithNotifyCallback);
-    return UNIMPLEMENTED();
+EXPORT(SceInt32, sceKernelPulseEventWithNotifyCallback, SceUID event_id, SceUInt32 set_pattern, SceUInt64 user_data, SceInt32 notify_arg) {
+    TRACY_FUNC(sceKernelPulseEventWithNotifyCallback, event_id, set_pattern, user_data, notify_arg);
+    const SceKernelEventNotifyOpt opt{ user_data, notify_arg };
+    return CALL_EXPORT(_sceKernelPulseEventWithNotifyCallback, event_id, set_pattern, &opt);
 }
 
-EXPORT(SceInt32, sceKernelReceiveMsgPipe, SceUID msgPipeId, void *pRecvBuf, SceSize recvSize, SceUInt32 waitMode, SceSize *pResult, SceUInt32 *pTimeout) {
+EXPORT(SceInt32, sceKernelReceiveMsgPipe, SceUID msgPipeId, Ptr<void> pRecvBuf, SceSize recvSize, SceUInt32 waitMode, Ptr<SceSize> pResult, Ptr<SceUInt32> pTimeout) {
     TRACY_FUNC(sceKernelReceiveMsgPipe, msgPipeId, pRecvBuf, recvSize, waitMode, pResult, pTimeout);
-    const auto ret = msgpipe_recv(emuenv.kernel, export_name, thread_id, msgPipeId, waitMode, pRecvBuf, recvSize, pTimeout);
-    if (static_cast<int>(ret) < 0) {
-        return ret;
-    }
-    if (pResult) {
-        *pResult = ret;
-    }
-    return SCE_KERNEL_OK;
+    // The one piece goes on the guest stack and the call goes through the vector form
+    const GuestStackAlloc piece(*emuenv.kernel.get_thread(thread_id)->cpu, sizeof(MsgPipeVector));
+    *Ptr<MsgPipeVector>(piece.address()).get(emuenv.mem) = { pRecvBuf, recvSize };
+    return CALL_EXPORT(sceKernelReceiveMsgPipeVector, msgPipeId, Ptr<const MsgPipeVector>(piece.address()), 1, waitMode, pResult, pTimeout);
 }
 
-EXPORT(SceInt32, sceKernelReceiveMsgPipeCB, SceUID msgPipeId, void *pRecvBuf, SceSize recvSize, SceUInt32 waitMode, SceSize *pResult, SceUInt32 *pTimeout) {
+EXPORT(SceInt32, sceKernelReceiveMsgPipeCB, SceUID msgPipeId, Ptr<void> pRecvBuf, SceSize recvSize, SceUInt32 waitMode, Ptr<SceSize> pResult, Ptr<SceUInt32> pTimeout) {
     TRACY_FUNC(sceKernelReceiveMsgPipeCB, msgPipeId, pRecvBuf, recvSize, waitMode, pResult, pTimeout);
-    process_callbacks(emuenv.kernel, thread_id);
-    return CALL_EXPORT(sceKernelReceiveMsgPipe, msgPipeId, pRecvBuf, recvSize, waitMode, pResult, pTimeout);
+    // The one piece goes on the guest stack and the call goes through the vector form
+    const GuestStackAlloc piece(*emuenv.kernel.get_thread(thread_id)->cpu, sizeof(MsgPipeVector));
+    *Ptr<MsgPipeVector>(piece.address()).get(emuenv.mem) = { pRecvBuf, recvSize };
+    return CALL_EXPORT(sceKernelReceiveMsgPipeVectorCB, msgPipeId, Ptr<const MsgPipeVector>(piece.address()), 1, waitMode, pResult, pTimeout);
 }
 
-EXPORT(int, sceKernelReceiveMsgPipeVector) {
-    TRACY_FUNC(sceKernelReceiveMsgPipeVector);
-    return UNIMPLEMENTED();
+EXPORT(SceInt32, sceKernelReceiveMsgPipeVector, SceUID msgPipeId, Ptr<const MsgPipeVector> vectors, SceUInt32 count, SceUInt32 waitMode, Ptr<SceSize> pResult, Ptr<SceUInt32> pTimeout) {
+    TRACY_FUNC(sceKernelReceiveMsgPipeVector, msgPipeId, vectors, count, waitMode, pResult, pTimeout);
+    // The mode, result and timeout go to the syscall in a block on the stack
+    const GuestStackAlloc block(*emuenv.kernel.get_thread(thread_id)->cpu, sizeof(SceKernelMsgPipeVectorOpt));
+    *Ptr<SceKernelMsgPipeVectorOpt>(block.address()).get(emuenv.mem) = { waitMode, pResult, pTimeout, 0 };
+    return CALL_EXPORT(_sceKernelReceiveMsgPipeVector, msgPipeId, vectors, count, Ptr<const SceKernelMsgPipeVectorOpt>(block.address()));
 }
 
-EXPORT(int, sceKernelReceiveMsgPipeVectorCB) {
-    TRACY_FUNC(sceKernelReceiveMsgPipeVectorCB);
-    return UNIMPLEMENTED();
+EXPORT(SceInt32, sceKernelReceiveMsgPipeVectorCB, SceUID msgPipeId, Ptr<const MsgPipeVector> vectors, SceUInt32 count, SceUInt32 waitMode, Ptr<SceSize> pResult, Ptr<SceUInt32> pTimeout) {
+    TRACY_FUNC(sceKernelReceiveMsgPipeVectorCB, msgPipeId, vectors, count, waitMode, pResult, pTimeout);
+    // The mode, result and timeout go to the syscall in a block on the stack
+    const GuestStackAlloc block(*emuenv.kernel.get_thread(thread_id)->cpu, sizeof(SceKernelMsgPipeVectorOpt));
+    *Ptr<SceKernelMsgPipeVectorOpt>(block.address()).get(emuenv.mem) = { waitMode, pResult, pTimeout, 0 };
+    return CALL_EXPORT(_sceKernelReceiveMsgPipeVectorCB, msgPipeId, vectors, count, Ptr<const SceKernelMsgPipeVectorOpt>(block.address()));
 }
 
-EXPORT(int, sceKernelRegisterThreadEventHandler, const char *name, SceUID thread_mask, SceUInt32 mask, Ptr<const void> handler, Address common) {
+EXPORT(int, sceKernelRegisterThreadEventHandler, Ptr<const char> name, SceUID thread_mask, SceUInt32 mask, Ptr<const void> handler, Address common) {
     TRACY_FUNC(sceKernelRegisterThreadEventHandler, name, thread_mask, mask, handler, common);
     sceKernelRegisterThreadEventHandlerOpt handler_opt = {
         .handler = handler,
@@ -1643,37 +1873,42 @@ EXPORT(int, sceKernelRegisterThreadEventHandler, const char *name, SceUID thread
     return CALL_EXPORT(_sceKernelRegisterThreadEventHandler, name, thread_mask, mask, &handler_opt);
 }
 
-EXPORT(SceInt32, sceKernelSendMsgPipe, SceUID msgPipeId, const void *pSendBuf, SceSize sendSize, SceUInt32 waitMode, SceSize *pResult, SceUInt32 *pTimeout) {
+EXPORT(SceInt32, sceKernelSendMsgPipe, SceUID msgPipeId, Ptr<const void> pSendBuf, SceSize sendSize, SceUInt32 waitMode, Ptr<SceSize> pResult, Ptr<SceUInt32> pTimeout) {
     TRACY_FUNC(sceKernelSendMsgPipe, msgPipeId, pSendBuf, sendSize, waitMode, pResult, pTimeout);
-    const auto ret = msgpipe_send(emuenv.kernel, export_name, thread_id, msgPipeId, waitMode, pSendBuf, sendSize, pTimeout);
-    if (static_cast<int>(ret) < 0) {
-        return ret;
-    }
-    if (pResult) {
-        *pResult = ret;
-    }
-    return SCE_KERNEL_OK;
+    // The one piece goes on the guest stack and the call goes through the vector form
+    const GuestStackAlloc piece(*emuenv.kernel.get_thread(thread_id)->cpu, sizeof(MsgPipeVector));
+    *Ptr<MsgPipeVector>(piece.address()).get(emuenv.mem) = { pSendBuf.cast<void>(), sendSize };
+    return CALL_EXPORT(sceKernelSendMsgPipeVector, msgPipeId, Ptr<const MsgPipeVector>(piece.address()), 1, waitMode, pResult, pTimeout);
 }
 
-EXPORT(SceInt32, sceKernelSendMsgPipeCB, SceUID msgPipeId, const void *pSendBuf, SceSize sendSize, SceUInt32 waitMode, SceSize *pResult, SceUInt32 *pTimeout) {
+EXPORT(SceInt32, sceKernelSendMsgPipeCB, SceUID msgPipeId, Ptr<const void> pSendBuf, SceSize sendSize, SceUInt32 waitMode, Ptr<SceSize> pResult, Ptr<SceUInt32> pTimeout) {
     TRACY_FUNC(sceKernelSendMsgPipeCB, msgPipeId, pSendBuf, sendSize, waitMode, pResult, pTimeout);
-    process_callbacks(emuenv.kernel, thread_id);
-    return CALL_EXPORT(sceKernelSendMsgPipe, msgPipeId, pSendBuf, sendSize, waitMode, pResult, pTimeout);
+    // The one piece goes on the guest stack and the call goes through the vector form
+    const GuestStackAlloc piece(*emuenv.kernel.get_thread(thread_id)->cpu, sizeof(MsgPipeVector));
+    *Ptr<MsgPipeVector>(piece.address()).get(emuenv.mem) = { pSendBuf.cast<void>(), sendSize };
+    return CALL_EXPORT(sceKernelSendMsgPipeVectorCB, msgPipeId, Ptr<const MsgPipeVector>(piece.address()), 1, waitMode, pResult, pTimeout);
 }
 
-EXPORT(int, sceKernelSendMsgPipeVector) {
-    TRACY_FUNC(sceKernelSendMsgPipeVector);
-    return UNIMPLEMENTED();
+EXPORT(SceInt32, sceKernelSendMsgPipeVector, SceUID msgPipeId, Ptr<const MsgPipeVector> vectors, SceUInt32 count, SceUInt32 waitMode, Ptr<SceSize> pResult, Ptr<SceUInt32> pTimeout) {
+    TRACY_FUNC(sceKernelSendMsgPipeVector, msgPipeId, vectors, count, waitMode, pResult, pTimeout);
+    // The mode, result and timeout go to the syscall in a block on the stack
+    const GuestStackAlloc block(*emuenv.kernel.get_thread(thread_id)->cpu, sizeof(SceKernelMsgPipeVectorOpt));
+    *Ptr<SceKernelMsgPipeVectorOpt>(block.address()).get(emuenv.mem) = { waitMode, pResult, pTimeout, 0 };
+    return CALL_EXPORT(_sceKernelSendMsgPipeVector, msgPipeId, vectors, count, Ptr<const SceKernelMsgPipeVectorOpt>(block.address()));
 }
 
-EXPORT(int, sceKernelSendMsgPipeVectorCB) {
-    TRACY_FUNC(sceKernelSendMsgPipeVectorCB);
-    return UNIMPLEMENTED();
+EXPORT(SceInt32, sceKernelSendMsgPipeVectorCB, SceUID msgPipeId, Ptr<const MsgPipeVector> vectors, SceUInt32 count, SceUInt32 waitMode, Ptr<SceSize> pResult, Ptr<SceUInt32> pTimeout) {
+    TRACY_FUNC(sceKernelSendMsgPipeVectorCB, msgPipeId, vectors, count, waitMode, pResult, pTimeout);
+    // The mode, result and timeout go to the syscall in a block on the stack
+    const GuestStackAlloc block(*emuenv.kernel.get_thread(thread_id)->cpu, sizeof(SceKernelMsgPipeVectorOpt));
+    *Ptr<SceKernelMsgPipeVectorOpt>(block.address()).get(emuenv.mem) = { waitMode, pResult, pTimeout, 0 };
+    return CALL_EXPORT(_sceKernelSendMsgPipeVectorCB, msgPipeId, vectors, count, Ptr<const SceKernelMsgPipeVectorOpt>(block.address()));
 }
 
-EXPORT(int, sceKernelSetEventWithNotifyCallback) {
-    TRACY_FUNC(sceKernelSetEventWithNotifyCallback);
-    return UNIMPLEMENTED();
+EXPORT(SceInt32, sceKernelSetEventWithNotifyCallback, SceUID event_id, SceUInt32 set_pattern, SceUInt64 user_data, SceInt32 notify_arg) {
+    TRACY_FUNC(sceKernelSetEventWithNotifyCallback, event_id, set_pattern, user_data, notify_arg);
+    const SceKernelEventNotifyOpt opt{ user_data, notify_arg };
+    return CALL_EXPORT(_sceKernelSetEventWithNotifyCallback, event_id, set_pattern, &opt);
 }
 
 EXPORT(int, sceKernelSetThreadContextForVM, SceUID threadId, Ptr<SceKernelThreadCpuRegisterInfo> pCpuRegisterInfo, Ptr<SceKernelThreadVfpRegisterInfo> pVfpRegisterInfo) {
@@ -1681,36 +1916,29 @@ EXPORT(int, sceKernelSetThreadContextForVM, SceUID threadId, Ptr<SceKernelThread
     return CALL_EXPORT(_sceKernelSetThreadContextForVM, threadId, pCpuRegisterInfo, pVfpRegisterInfo);
 }
 
-EXPORT(int, sceKernelSetTimerEvent, SceUID timer_handle, SceInt32 type, SceKernelSysClock *interval, SceInt32 repeats) {
+EXPORT(SceInt32, sceKernelSetTimerEvent, SceUID timer_handle, SceInt32 type, Ptr<const SceKernelSysClock> interval, SceInt32 repeats) {
     TRACY_FUNC(sceKernelSetTimerEvent, timer_handle, type, interval, repeats);
-
-    return timer_set(emuenv.kernel, export_name, thread_id, timer_handle, type, interval, repeats);
+    return CALL_EXPORT(_sceKernelSetTimerEvent, timer_handle, type, interval, repeats);
 }
 
-EXPORT(int, sceKernelSetTimerTime) {
-    TRACY_FUNC(sceKernelSetTimerTime);
-    return UNIMPLEMENTED();
+EXPORT(SceInt32, sceKernelSetTimerTime, SceUID timer_handle, Ptr<SceKernelSysClock> time) {
+    TRACY_FUNC(sceKernelSetTimerTime, timer_handle, time);
+    return CALL_EXPORT(_sceKernelSetTimerTime, timer_handle, time);
 }
 
 EXPORT(int, sceKernelSignalLwCond, Ptr<SceKernelLwCondWork> workarea) {
     TRACY_FUNC(sceKernelSignalLwCond, workarea);
-    SceUID condid = workarea.get(emuenv.mem)->uid;
-    return condvar_signal(emuenv.kernel, export_name, thread_id, condid,
-        Condvar::SignalTarget(Condvar::SignalTarget::Type::Any), SyncWeight::Light);
+    return CALL_EXPORT(_sceKernelSignalLwCond, workarea);
 }
 
 EXPORT(int, sceKernelSignalLwCondAll, Ptr<SceKernelLwCondWork> workarea) {
     TRACY_FUNC(sceKernelSignalLwCondAll, workarea);
-    SceUID condid = workarea.get(emuenv.mem)->uid;
-    return condvar_signal(emuenv.kernel, export_name, thread_id, condid,
-        Condvar::SignalTarget(Condvar::SignalTarget::Type::All), SyncWeight::Light);
+    return CALL_EXPORT(_sceKernelSignalLwCondAll, workarea);
 }
 
 EXPORT(int, sceKernelSignalLwCondTo, Ptr<SceKernelLwCondWork> workarea, SceUID thread_target) {
     TRACY_FUNC(sceKernelSignalLwCondTo, workarea, thread_target);
-    SceUID condid = workarea.get(emuenv.mem)->uid;
-    return condvar_signal(emuenv.kernel, export_name, thread_id, condid,
-        Condvar::SignalTarget(Condvar::SignalTarget::Type::Specific, thread_target), SyncWeight::Light);
+    return CALL_EXPORT(_sceKernelSignalLwCondTo, workarea, thread_target);
 }
 
 EXPORT(int, sceKernelStackChkFail) {
@@ -1718,9 +1946,12 @@ EXPORT(int, sceKernelStackChkFail) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, sceKernelStartModule, SceUID uid, SceSize args, Ptr<const void> argp, SceUInt32 flags, const SceKernelStartModuleOpt *pOpt, int *pRes) {
+EXPORT(int, sceKernelStartModule, SceUID uid, SceSize args, Ptr<const void> argp, SceUInt32 flags, Ptr<const void> pOpt, Ptr<SceInt32> pRes) {
     TRACY_FUNC(sceKernelStartModule, uid, args, argp, flags, pOpt, pRes);
-    return CALL_EXPORT(_sceKernelStartModule, uid, args, argp, flags, pOpt, pRes);
+    // libkernel passes the arguments after argp in a block on the caller's stack
+    const GuestStackAlloc block(*emuenv.kernel.get_thread(thread_id)->cpu, sizeof(SceKernelModuleCall_opt));
+    *Ptr<SceKernelModuleCall_opt>(block.address()).get(emuenv.mem) = { flags, pOpt, pRes, 0 };
+    return CALL_EXPORT(_sceKernelStartModule, uid, args, argp, Ptr<const SceKernelModuleCall_opt>(block.address()));
 }
 
 EXPORT(int, sceKernelStartThread, SceUID thid, SceSize arglen, const Ptr<void> argp) {
@@ -1728,20 +1959,25 @@ EXPORT(int, sceKernelStartThread, SceUID thid, SceSize arglen, const Ptr<void> a
     return CALL_EXPORT(_sceKernelStartThread, thid, arglen, argp);
 }
 
-EXPORT(int, sceKernelStopModule, SceUID uid, SceSize args, Ptr<const void> argp, SceUInt32 flags, const SceKernelStopModuleOpt *pOpt, int *pRes) {
+EXPORT(int, sceKernelStopModule, SceUID uid, SceSize args, Ptr<const void> argp, SceUInt32 flags, Ptr<const void> pOpt, Ptr<SceInt32> pRes) {
     TRACY_FUNC(sceKernelStopModule, uid, args, argp, flags, pOpt, pRes);
-    return CALL_EXPORT(_sceKernelStopModule, uid, args, argp, flags, pOpt, pRes);
+    // libkernel passes the arguments after argp in a block on the caller's stack
+    const GuestStackAlloc block(*emuenv.kernel.get_thread(thread_id)->cpu, sizeof(SceKernelModuleCall_opt));
+    *Ptr<SceKernelModuleCall_opt>(block.address()).get(emuenv.mem) = { flags, pOpt, pRes, 0 };
+    return CALL_EXPORT(_sceKernelStopModule, uid, args, argp, Ptr<const SceKernelModuleCall_opt>(block.address()));
 }
 
-EXPORT(int, sceKernelStopUnloadModule, SceUID uid, SceSize args, Ptr<const void> argp, SceUInt32 flags, const void *pOpt, int *pRes) {
+EXPORT(int, sceKernelStopUnloadModule, SceUID uid, SceSize args, Ptr<const void> argp, SceUInt32 flags, Ptr<const void> pOpt, Ptr<SceInt32> pRes) {
     TRACY_FUNC(sceKernelStopUnloadModule, uid, args, argp, flags, pOpt, pRes);
-    return CALL_EXPORT(_sceKernelStopUnloadModule, uid, args, argp, flags, pOpt, pRes);
+    // libkernel passes the arguments after argp in a block on the caller's stack
+    const GuestStackAlloc block(*emuenv.kernel.get_thread(thread_id)->cpu, sizeof(SceKernelModuleCall_opt));
+    *Ptr<SceKernelModuleCall_opt>(block.address()).get(emuenv.mem) = { flags, pOpt, pRes, 0 };
+    return CALL_EXPORT(_sceKernelStopUnloadModule, uid, args, argp, Ptr<const SceKernelModuleCall_opt>(block.address()));
 }
 
 EXPORT(int, sceKernelTryLockLwMutex, Ptr<SceKernelLwMutexWork> workarea, int lock_count) {
     TRACY_FUNC(sceKernelTryLockLwMutex, workarea, lock_count);
-    const auto lwmutexid = workarea.get(emuenv.mem)->uid;
-    return mutex_try_lock(emuenv.kernel, emuenv.mem, export_name, thread_id, lwmutexid, lock_count, SyncWeight::Light);
+    return take_lw_mutex(emuenv.mem, workarea, thread_id, lock_count);
 }
 
 EXPORT(int, sceKernelTryLockLwMutex_16XX, Ptr<SceKernelLwMutexWork> workarea, int lock_count) {
@@ -1749,42 +1985,36 @@ EXPORT(int, sceKernelTryLockLwMutex_16XX, Ptr<SceKernelLwMutexWork> workarea, in
     return CALL_EXPORT(sceKernelTryLockLwMutex, workarea, lock_count);
 }
 
-EXPORT(int, sceKernelTryReceiveMsgPipe, SceUID msgpipe_id, char *recv_buf, SceSize msg_size, SceUInt32 wait_mode, SceSize *result) {
+EXPORT(int, sceKernelTryReceiveMsgPipe, SceUID msgpipe_id, Ptr<void> recv_buf, SceSize msg_size, SceUInt32 wait_mode, Ptr<SceSize> result) {
     TRACY_FUNC(sceKernelTryReceiveMsgPipe, msgpipe_id, recv_buf, msg_size, wait_mode, result);
-    const auto ret = msgpipe_recv(emuenv.kernel, export_name, thread_id, msgpipe_id, wait_mode | SCE_KERNEL_MSG_PIPE_MODE_DONT_WAIT, recv_buf, msg_size, 0);
-    if (ret == 0) {
-        return SCE_KERNEL_ERROR_MPP_EMPTY;
-    }
-    if (result) {
-        *result = ret;
-    }
-    return SCE_KERNEL_OK;
+    // The one piece goes on the guest stack and the call goes through the vector form
+    const GuestStackAlloc piece(*emuenv.kernel.get_thread(thread_id)->cpu, sizeof(MsgPipeVector));
+    *Ptr<MsgPipeVector>(piece.address()).get(emuenv.mem) = { recv_buf, msg_size };
+    return CALL_EXPORT(sceKernelTryReceiveMsgPipeVector, msgpipe_id, Ptr<const MsgPipeVector>(piece.address()), 1, wait_mode, result);
 }
 
-EXPORT(int, sceKernelTryReceiveMsgPipeVector) {
-    TRACY_FUNC(sceKernelTryReceiveMsgPipeVector);
-    return UNIMPLEMENTED();
+EXPORT(SceInt32, sceKernelTryReceiveMsgPipeVector, SceUID msgPipeId, Ptr<const MsgPipeVector> vectors, SceUInt32 count, SceUInt32 waitMode, Ptr<SceSize> pResult) {
+    TRACY_FUNC(sceKernelTryReceiveMsgPipeVector, msgPipeId, vectors, count, waitMode, pResult);
+    // The mode, result and timeout go to the syscall in a block on the stack
+    const GuestStackAlloc block(*emuenv.kernel.get_thread(thread_id)->cpu, sizeof(SceKernelMsgPipeVectorOpt));
+    *Ptr<SceKernelMsgPipeVectorOpt>(block.address()).get(emuenv.mem) = { waitMode, pResult, Ptr<SceUInt32>(), 0 };
+    return CALL_EXPORT(_sceKernelTryReceiveMsgPipeVector, msgPipeId, vectors, count, Ptr<const SceKernelMsgPipeVectorOpt>(block.address()));
 }
 
-EXPORT(int, sceKernelTrySendMsgPipe, SceUID msgPipeId, const void *pSendBuf, SceSize sendSize, SceUInt32 waitMode, SceSize *pResult) {
+EXPORT(int, sceKernelTrySendMsgPipe, SceUID msgPipeId, Ptr<const void> pSendBuf, SceSize sendSize, SceUInt32 waitMode, Ptr<SceSize> pResult) {
     TRACY_FUNC(sceKernelTrySendMsgPipe, msgPipeId, pSendBuf, sendSize, waitMode, pResult);
-    STUBBED("");
-    waitMode |= SCE_KERNEL_MSG_PIPE_MODE_DONT_WAIT;
-    SceUInt32 pTimeout = 0;
-    const auto ret = msgpipe_send(emuenv.kernel, export_name, thread_id, msgPipeId, waitMode, pSendBuf, sendSize, &pTimeout);
-    if (static_cast<int>(ret) < 0) {
-        return ret;
-    }
-    if (pResult) {
-        *pResult = ret;
-    }
-    return SCE_KERNEL_OK;
-    // return UNIMPLEMENTED();
+    // The one piece goes on the guest stack and the call goes through the vector form
+    const GuestStackAlloc piece(*emuenv.kernel.get_thread(thread_id)->cpu, sizeof(MsgPipeVector));
+    *Ptr<MsgPipeVector>(piece.address()).get(emuenv.mem) = { pSendBuf.cast<void>(), sendSize };
+    return CALL_EXPORT(sceKernelTrySendMsgPipeVector, msgPipeId, Ptr<const MsgPipeVector>(piece.address()), 1, waitMode, pResult);
 }
 
-EXPORT(int, sceKernelTrySendMsgPipeVector) {
-    TRACY_FUNC(sceKernelTrySendMsgPipeVector);
-    return UNIMPLEMENTED();
+EXPORT(SceInt32, sceKernelTrySendMsgPipeVector, SceUID msgPipeId, Ptr<const MsgPipeVector> vectors, SceUInt32 count, SceUInt32 waitMode, Ptr<SceSize> pResult) {
+    TRACY_FUNC(sceKernelTrySendMsgPipeVector, msgPipeId, vectors, count, waitMode, pResult);
+    // The mode, result and timeout go to the syscall in a block on the stack
+    const GuestStackAlloc block(*emuenv.kernel.get_thread(thread_id)->cpu, sizeof(SceKernelMsgPipeVectorOpt));
+    *Ptr<SceKernelMsgPipeVectorOpt>(block.address()).get(emuenv.mem) = { waitMode, pResult, Ptr<SceUInt32>(), 0 };
+    return CALL_EXPORT(_sceKernelTrySendMsgPipeVector, msgPipeId, vectors, count, Ptr<const SceKernelMsgPipeVectorOpt>(block.address()));
 }
 
 EXPORT(int, sceKernelUnloadModule, SceUID uid, SceUInt32 flags, const void *pOpt) {
@@ -1794,8 +2024,7 @@ EXPORT(int, sceKernelUnloadModule, SceUID uid, SceUInt32 flags, const void *pOpt
 
 EXPORT(int, sceKernelUnlockLwMutex, Ptr<SceKernelLwMutexWork> workarea, int unlock_count) {
     TRACY_FUNC(sceKernelUnlockLwMutex, workarea, unlock_count);
-    const auto lwmutexid = workarea.get(emuenv.mem)->uid;
-    return mutex_unlock(emuenv.kernel, export_name, thread_id, lwmutexid, unlock_count, SyncWeight::Light);
+    return unlock_lw_mutex(emuenv, export_name, thread_id, workarea, unlock_count);
 }
 
 EXPORT(int, sceKernelUnlockLwMutex_0, Ptr<SceKernelLwMutexWork> workarea, int unlock_count) {
@@ -1805,38 +2034,58 @@ EXPORT(int, sceKernelUnlockLwMutex_0, Ptr<SceKernelLwMutexWork> workarea, int un
 
 EXPORT(int, sceKernelUnlockLwMutex2, Ptr<SceKernelLwMutexWork> workarea, int unlock_count) {
     TRACY_FUNC(sceKernelUnlockLwMutex2, workarea, unlock_count);
-    const auto lwmutexid = workarea.get(emuenv.mem)->uid;
-    return mutex_unlock(emuenv.kernel, export_name, thread_id, lwmutexid, unlock_count, SyncWeight::Light);
+    // Arguments the kernel would refuse fail without the syscall, and a misaligned work area is left
+    // to the unlock, which refuses it
+    if (workarea.address() % 8 == 0 && is_valid_addr_len(emuenv.mem, workarea.address(), sizeof(SceKernelLwMutexWork))) {
+        const SceUID uid = workarea.get(emuenv.mem)->uid;
+        if (uid < 0)
+            return SCE_KERNEL_ERROR_UNKNOWN_LW_MUTEX_ID;
+        if (unlock_count <= 0 || uid == 0)
+            return SCE_KERNEL_ERROR_ILLEGAL_COUNT;
+    }
+    return unlock_lw_mutex(emuenv, export_name, thread_id, workarea, unlock_count);
 }
 
-EXPORT(SceInt32, sceKernelWaitCond, SceUID condId, SceUInt32 *pTimeout) {
+EXPORT(SceInt32, sceKernelWaitCond, SceUID condId, Ptr<SceUInt32> pTimeout) {
     TRACY_FUNC(sceKernelWaitCond, condId, pTimeout);
+    const GuestStackAlloc frame(*emuenv.kernel.get_thread(thread_id)->cpu, FORWARD_FRAME_SIZE);
     return CALL_EXPORT(_sceKernelWaitCond, condId, pTimeout);
 }
 
-EXPORT(SceInt32, sceKernelWaitCondCB, SceUID condId, SceUInt32 *pTimeout) {
+EXPORT(SceInt32, sceKernelWaitCondCB, SceUID condId, Ptr<SceUInt32> pTimeout) {
     TRACY_FUNC(sceKernelWaitCondCB, condId, pTimeout);
+    const GuestStackAlloc frame(*emuenv.kernel.get_thread(thread_id)->cpu, FORWARD_FRAME_SIZE);
     return CALL_EXPORT(_sceKernelWaitCondCB, condId, pTimeout);
 }
 
-EXPORT(SceInt32, sceKernelWaitEvent, SceUID event_id, SceUInt32 bit_pattern, SceUInt32 *result_pattern, SceUInt64 *user_data, SceUInt32 *timeout) {
+// The user data and the timeout go to the syscall in a block on the stack, which it reads as 0x10 bytes
+EXPORT(SceInt32, sceKernelWaitEvent, SceUID event_id, SceUInt32 bit_pattern, Ptr<SceUInt32> result_pattern, Ptr<SceUInt64> user_data, Ptr<SceUInt32> timeout) {
     TRACY_FUNC(sceKernelWaitEvent, event_id, bit_pattern, result_pattern, user_data, timeout);
-    return CALL_EXPORT(_sceKernelWaitEvent, event_id, bit_pattern, result_pattern, user_data, timeout);
+    const GuestStackAlloc block(*emuenv.kernel.get_thread(thread_id)->cpu, WAIT_BLOCK_SIZE);
+    *Ptr<SceKernelWaitEventOpt>(block.address()).get(emuenv.mem) = { user_data, timeout };
+    return CALL_EXPORT(_sceKernelWaitEvent, event_id, bit_pattern, result_pattern, Ptr<const SceKernelWaitEventOpt>(block.address()));
 }
 
-EXPORT(SceInt32, sceKernelWaitEventCB, SceUID event_id, SceUInt32 bit_pattern, SceUInt32 *result_pattern, SceUInt64 *user_data, SceUInt32 *timeout) {
+EXPORT(SceInt32, sceKernelWaitEventCB, SceUID event_id, SceUInt32 bit_pattern, Ptr<SceUInt32> result_pattern, Ptr<SceUInt64> user_data, Ptr<SceUInt32> timeout) {
     TRACY_FUNC(sceKernelWaitEventCB, event_id, bit_pattern, result_pattern, user_data, timeout);
-    return CALL_EXPORT(_sceKernelWaitEventCB, event_id, bit_pattern, result_pattern, user_data, timeout);
+    const GuestStackAlloc block(*emuenv.kernel.get_thread(thread_id)->cpu, WAIT_BLOCK_SIZE);
+    *Ptr<SceKernelWaitEventOpt>(block.address()).get(emuenv.mem) = { user_data, timeout };
+    return CALL_EXPORT(_sceKernelWaitEventCB, event_id, bit_pattern, result_pattern, Ptr<const SceKernelWaitEventOpt>(block.address()));
 }
 
-EXPORT(SceInt32, sceKernelWaitEventFlag, SceUID evfId, SceUInt32 bitPattern, SceUInt32 waitMode, SceUInt32 *pResultPat, SceUInt32 *pTimeout) {
+// The result pattern and the timeout go to the syscall in a block on the stack, read as 0x10 bytes
+EXPORT(SceInt32, sceKernelWaitEventFlag, SceUID evfId, SceUInt32 bitPattern, SceUInt32 waitMode, Ptr<SceUInt32> pResultPat, Ptr<SceUInt32> pTimeout) {
     TRACY_FUNC(sceKernelWaitEventFlag, evfId, bitPattern, waitMode, pResultPat, pTimeout);
-    return eventflag_wait(emuenv.kernel, export_name, thread_id, evfId, bitPattern, waitMode, pResultPat, pTimeout);
+    const GuestStackAlloc block(*emuenv.kernel.get_thread(thread_id)->cpu, WAIT_BLOCK_SIZE);
+    *Ptr<SceKernelWaitEventFlagOpt>(block.address()).get(emuenv.mem) = { pResultPat, pTimeout };
+    return CALL_EXPORT(_sceKernelWaitEventFlag, evfId, bitPattern, waitMode, Ptr<const SceKernelWaitEventFlagOpt>(block.address()));
 }
 
-EXPORT(SceInt32, sceKernelWaitEventFlagCB, SceUID evfId, SceUInt32 bitPattern, SceUInt32 waitMode, SceUInt32 *pResultPat, SceUInt32 *pTimeout) {
+EXPORT(SceInt32, sceKernelWaitEventFlagCB, SceUID evfId, SceUInt32 bitPattern, SceUInt32 waitMode, Ptr<SceUInt32> pResultPat, Ptr<SceUInt32> pTimeout) {
     TRACY_FUNC(sceKernelWaitEventFlagCB, evfId, bitPattern, waitMode, pResultPat, pTimeout);
-    return CALL_EXPORT(_sceKernelWaitEventFlagCB, evfId, bitPattern, waitMode, pResultPat, pTimeout);
+    const GuestStackAlloc block(*emuenv.kernel.get_thread(thread_id)->cpu, WAIT_BLOCK_SIZE);
+    *Ptr<SceKernelWaitEventFlagOpt>(block.address()).get(emuenv.mem) = { pResultPat, pTimeout };
+    return CALL_EXPORT(_sceKernelWaitEventFlagCB, evfId, bitPattern, waitMode, Ptr<const SceKernelWaitEventFlagOpt>(block.address()));
 }
 
 EXPORT(int, sceKernelWaitException) {
@@ -1849,54 +2098,69 @@ EXPORT(int, sceKernelWaitExceptionCB) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, sceKernelWaitLwCond, Ptr<SceKernelLwCondWork> workarea, SceUInt32 *timeout) {
+EXPORT(int, sceKernelWaitLwCond, Ptr<SceKernelLwCondWork> workarea, Ptr<SceUInt32> timeout) {
     TRACY_FUNC(sceKernelWaitLwCond, workarea, timeout);
-    const auto cond_id = workarea.get(emuenv.mem)->uid;
-    return condvar_wait(emuenv.kernel, emuenv.mem, export_name, thread_id, cond_id, timeout, SyncWeight::Light);
+    const GuestStackAlloc frame(*emuenv.kernel.get_thread(thread_id)->cpu, FORWARD_FRAME_SIZE);
+    return CALL_EXPORT(_sceKernelWaitLwCond, workarea, timeout);
 }
 
-EXPORT(SceInt32, sceKernelWaitLwCondCB, Ptr<SceKernelLwCondWork> pWork, SceUInt32 *pTimeout) {
+EXPORT(SceInt32, sceKernelWaitLwCondCB, Ptr<SceKernelLwCondWork> pWork, Ptr<SceUInt32> pTimeout) {
     TRACY_FUNC(sceKernelWaitLwCondCB, pWork, pTimeout);
+    const GuestStackAlloc frame(*emuenv.kernel.get_thread(thread_id)->cpu, FORWARD_FRAME_SIZE);
     return CALL_EXPORT(_sceKernelWaitLwCondCB, pWork, pTimeout);
 }
 
-EXPORT(int, sceKernelWaitMultipleEvents) {
-    TRACY_FUNC(sceKernelWaitMultipleEvents);
-    return UNIMPLEMENTED();
+// The results and the timeout go to the syscall in a block on the stack
+static Ptr<const SceKernelWaitMultipleEventsOpt> wait_multiple_events_block(EmuEnvState &emuenv, const GuestStackAlloc &block, Ptr<SceKernelResultEvent> results, Ptr<SceUInt32> timeout) {
+    *Ptr<SceKernelWaitMultipleEventsOpt>(block.address()).get(emuenv.mem) = { results, timeout, {} };
+    return Ptr<const SceKernelWaitMultipleEventsOpt>(block.address());
 }
 
-EXPORT(int, sceKernelWaitMultipleEventsCB) {
-    TRACY_FUNC(sceKernelWaitMultipleEventsCB);
-    return UNIMPLEMENTED();
+EXPORT(SceInt32, sceKernelWaitMultipleEvents, Ptr<const SceKernelWaitEvent> events, SceUInt32 count, SceUInt32 mode, Ptr<SceKernelResultEvent> results, Ptr<SceUInt32> timeout) {
+    TRACY_FUNC(sceKernelWaitMultipleEvents, events, count, mode, results, timeout);
+    const GuestStackAlloc block(*emuenv.kernel.get_thread(thread_id)->cpu, sizeof(SceKernelWaitMultipleEventsOpt));
+    return CALL_EXPORT(_sceKernelWaitMultipleEvents, events, count, mode, wait_multiple_events_block(emuenv, block, results, timeout));
 }
 
-EXPORT(SceInt32, sceKernelWaitSema, SceUID semaId, SceInt32 needCount, SceUInt32 *pTimeout) {
+EXPORT(SceInt32, sceKernelWaitMultipleEventsCB, Ptr<const SceKernelWaitEvent> events, SceUInt32 count, SceUInt32 mode, Ptr<SceKernelResultEvent> results, Ptr<SceUInt32> timeout) {
+    TRACY_FUNC(sceKernelWaitMultipleEventsCB, events, count, mode, results, timeout);
+    const GuestStackAlloc block(*emuenv.kernel.get_thread(thread_id)->cpu, sizeof(SceKernelWaitMultipleEventsOpt));
+    return CALL_EXPORT(_sceKernelWaitMultipleEventsCB, events, count, mode, wait_multiple_events_block(emuenv, block, results, timeout));
+}
+
+EXPORT(SceInt32, sceKernelWaitSema, SceUID semaId, SceInt32 needCount, Ptr<SceUInt32> pTimeout) {
     TRACY_FUNC(sceKernelWaitSema, semaId, needCount, pTimeout);
+    const GuestStackAlloc frame(*emuenv.kernel.get_thread(thread_id)->cpu, FORWARD_FRAME_SIZE);
     return CALL_EXPORT(_sceKernelWaitSema, semaId, needCount, pTimeout);
 }
 
-EXPORT(SceInt32, sceKernelWaitSemaCB, SceUID semaId, SceInt32 needCount, SceUInt32 *pTimeout) {
+EXPORT(SceInt32, sceKernelWaitSemaCB, SceUID semaId, SceInt32 needCount, Ptr<SceUInt32> pTimeout) {
     TRACY_FUNC(sceKernelWaitSemaCB, semaId, needCount, pTimeout);
+    const GuestStackAlloc frame(*emuenv.kernel.get_thread(thread_id)->cpu, FORWARD_FRAME_SIZE);
     return CALL_EXPORT(_sceKernelWaitSemaCB, semaId, needCount, pTimeout);
 }
 
-EXPORT(int, sceKernelWaitSignal, uint32_t unknown, uint32_t delay, uint32_t timeout) {
+EXPORT(int, sceKernelWaitSignal, uint32_t unknown, uint32_t delay, Ptr<SceUInt32> timeout) {
     TRACY_FUNC(sceKernelWaitSignal, unknown, delay, timeout);
+    const GuestStackAlloc frame(*emuenv.kernel.get_thread(thread_id)->cpu, FORWARD_FRAME_SIZE);
     return CALL_EXPORT(_sceKernelWaitSignal, unknown, delay, timeout);
 }
 
-EXPORT(int, sceKernelWaitSignalCB, uint32_t unknown, uint32_t delay, uint32_t timeout) {
+EXPORT(int, sceKernelWaitSignalCB, uint32_t unknown, uint32_t delay, Ptr<SceUInt32> timeout) {
     TRACY_FUNC(sceKernelWaitSignalCB, unknown, delay, timeout);
+    const GuestStackAlloc frame(*emuenv.kernel.get_thread(thread_id)->cpu, FORWARD_FRAME_SIZE);
     return CALL_EXPORT(_sceKernelWaitSignalCB, unknown, delay, timeout);
 }
 
-EXPORT(int, sceKernelWaitThreadEnd, SceUID thid, int *stat, SceUInt *timeout) {
+EXPORT(int, sceKernelWaitThreadEnd, SceUID thid, Ptr<SceInt32> stat, Ptr<SceUInt32> timeout) {
     TRACY_FUNC(sceKernelWaitThreadEnd, thid, stat, timeout);
+    const GuestStackAlloc frame(*emuenv.kernel.get_thread(thread_id)->cpu, FORWARD_FRAME_SIZE);
     return CALL_EXPORT(_sceKernelWaitThreadEnd, thid, stat, timeout);
 }
 
-EXPORT(int, sceKernelWaitThreadEndCB, SceUID thid, int *stat, SceUInt *timeout) {
+EXPORT(int, sceKernelWaitThreadEndCB, SceUID thid, Ptr<SceInt32> stat, Ptr<SceUInt32> timeout) {
     TRACY_FUNC(sceKernelWaitThreadEndCB, thid, stat, timeout);
+    const GuestStackAlloc frame(*emuenv.kernel.get_thread(thread_id)->cpu, FORWARD_FRAME_SIZE);
     return CALL_EXPORT(_sceKernelWaitThreadEndCB, thid, stat, timeout);
 }
 

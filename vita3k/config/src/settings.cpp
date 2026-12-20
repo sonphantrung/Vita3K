@@ -50,7 +50,7 @@ void copy_global_to_current(Config::CurrentConfig &current, const Config &cfg) {
     current.import_textures = cfg.import_textures;
     current.export_textures = cfg.export_textures;
     current.export_as_png = cfg.export_as_png;
-    current.fps_hack = cfg.fps_hack;
+    current.vblank_rate = cfg.vblank_rate;
     current.shader_cache = cfg.shader_cache;
     current.spirv_shader = cfg.spirv_shader;
     current.texture_cache = cfg.texture_cache;
@@ -71,6 +71,7 @@ void copy_global_to_current(Config::CurrentConfig &current, const Config &cfg) {
     current.log_uniforms = cfg.log_uniforms;
     current.color_surface_debug = cfg.color_surface_debug;
     current.validation_layer = cfg.validation_layer;
+    current.disable_mask_bit = cfg.disable_mask_bit;
     current.tracy_primitive_impl = cfg.tracy_primitive_impl;
     current.tracy_advanced_profiling_modules = cfg.tracy_advanced_profiling_modules;
 }
@@ -95,7 +96,7 @@ void copy_current_to_global(Config &cfg, const Config::CurrentConfig &current) {
     cfg.import_textures = current.import_textures;
     cfg.export_textures = current.export_textures;
     cfg.export_as_png = current.export_as_png;
-    cfg.fps_hack = current.fps_hack;
+    cfg.vblank_rate = current.vblank_rate;
     cfg.shader_cache = current.shader_cache;
     cfg.spirv_shader = current.spirv_shader;
     cfg.texture_cache = current.texture_cache;
@@ -116,6 +117,7 @@ void copy_current_to_global(Config &cfg, const Config::CurrentConfig &current) {
     cfg.log_uniforms = current.log_uniforms;
     cfg.color_surface_debug = current.color_surface_debug;
     cfg.validation_layer = current.validation_layer;
+    cfg.disable_mask_bit = current.disable_mask_bit;
     cfg.tracy_primitive_impl = current.tracy_primitive_impl;
     cfg.tracy_advanced_profiling_modules = current.tracy_advanced_profiling_modules;
 }
@@ -143,6 +145,7 @@ std::vector<RestartRequiredSetting> get_restart_required_settings(
     append_if_changed(before.memory_mapping != after.memory_mapping, RestartRequiredSetting::MemoryMapping);
     append_if_changed(before.audio_backend != after.audio_backend, RestartRequiredSetting::AudioBackend);
     append_if_changed(before.validation_layer != after.validation_layer, RestartRequiredSetting::ValidationLayer);
+    append_if_changed(before.disable_mask_bit != after.disable_mask_bit, RestartRequiredSetting::DisableMaskBit);
 
     return changed;
 }
@@ -197,7 +200,7 @@ bool load_custom_config(Config::CurrentConfig &out, const fs::path &config_path,
         out.import_textures = gpu.attribute("import-textures").as_bool();
         out.export_textures = gpu.attribute("export-textures").as_bool();
         out.export_as_png = gpu.attribute("export-as-png").as_bool();
-        out.fps_hack = gpu.attribute("fps-hack").as_bool();
+        out.vblank_rate = gpu.attribute("vblank-rate").as_int(out.vblank_rate);
         out.shader_cache = gpu.attribute("shader-cache").as_bool(true);
         out.spirv_shader = gpu.attribute("spirv-shader").as_bool();
         out.texture_cache = gpu.attribute("texture-cache").as_bool(true);
@@ -237,6 +240,7 @@ bool load_custom_config(Config::CurrentConfig &out, const fs::path &config_path,
         out.log_uniforms = dbg.attribute("log-uniforms").as_bool();
         out.color_surface_debug = dbg.attribute("color-surface-debug").as_bool();
         out.validation_layer = dbg.attribute("validation-layer").as_bool(true);
+        out.disable_mask_bit = dbg.attribute("disable-mask-bit").as_bool();
     }
 
     if (!config_child.child("network").empty())
@@ -285,7 +289,7 @@ bool save_custom_config(const Config::CurrentConfig &cc, const fs::path &config_
     gpu_child.append_attribute("import-textures") = cc.import_textures;
     gpu_child.append_attribute("export-textures") = cc.export_textures;
     gpu_child.append_attribute("export-as-png") = cc.export_as_png;
-    gpu_child.append_attribute("fps-hack") = cc.fps_hack;
+    gpu_child.append_attribute("vblank-rate") = cc.vblank_rate;
     gpu_child.append_attribute("shader-cache") = cc.shader_cache;
     gpu_child.append_attribute("spirv-shader") = cc.spirv_shader;
     gpu_child.append_attribute("texture-cache") = cc.texture_cache;
@@ -315,6 +319,7 @@ bool save_custom_config(const Config::CurrentConfig &cc, const fs::path &config_
     debug_child.append_attribute("log-uniforms") = cc.log_uniforms;
     debug_child.append_attribute("color-surface-debug") = cc.color_surface_debug;
     debug_child.append_attribute("validation-layer") = cc.validation_layer;
+    debug_child.append_attribute("disable-mask-bit") = cc.disable_mask_bit;
 
     auto network_child = config_child.append_child("network");
     network_child.append_attribute("psn-signed-in") = cc.psn_signed_in;
@@ -353,10 +358,10 @@ int delete_all_custom_configs(const fs::path &config_path) {
         const auto file_name = entry.path().filename().string();
         if (!entry.path().has_extension() || entry.path().extension() != ".xml")
             continue;
-        if (file_name.rfind("config_", 0) != 0)
+        if (!file_name.starts_with("config_"))
             continue;
 
-        boost::system::error_code error;
+        std::error_code error;
         if (fs::remove(entry.path(), error) && !error)
             ++removed;
     }
@@ -404,7 +409,7 @@ std::vector<std::pair<std::string, bool>> get_modules_list(
         for (auto &m : modules)
             m.second = std::ranges::contains(lle_modules, m.first);
 
-        std::sort(modules.begin(), modules.end(), [](const auto &a, const auto &b) {
+        std::ranges::sort(modules, [](const auto &a, const auto &b) {
             if (a.second == b.second)
                 return a.first < b.first;
             return a.second;

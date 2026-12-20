@@ -158,7 +158,10 @@ ProgramInput get_program_input(const SceGxmProgram &program) {
                     auto &buffer = uniform_buffers.at(parameter.container_index);
                     buffer.size = std::max(parameter.resource_index + parameter_size_in_f32, buffer.size);
 
-                    if (!container) {
+                    if (container) {
+                        buffer.reg_block_size = container->size_in_f32;
+                        buffer.reg_start_offset = container->base_sa_offset;
+                    } else {
                         buffer.reg_start_offset = std::min(buffer.reg_start_offset, offset);
                     }
                 }
@@ -187,17 +190,23 @@ ProgramInput get_program_input(const SceGxmProgram &program) {
             break;
         }
         case SCE_GXM_PARAMETER_CATEGORY_UNIFORM_BUFFER: {
+            const auto container = gxp::get_container_by_index(program, parameter.resource_index);
             if (!uniform_buffers.contains(parameter.resource_index)) {
                 UniformBuffer buffer;
                 buffer.index = parameter.resource_index;
-                buffer.reg_block_size = 0;
+                buffer.reg_block_size = container ? container->size_in_f32 : 0;
                 buffer.rw = false;
-                buffer.reg_start_offset = 0;
-                buffer.size = (parameter.array_size + 3) / 4;
+                buffer.reg_start_offset = container ? container->base_sa_offset : 0;
+                buffer.size = std::max<uint32_t>((parameter.array_size + 3) / 4, buffer.reg_block_size);
                 uniform_buffers.emplace(parameter.resource_index, buffer);
             } else {
                 auto &buffer = uniform_buffers.at(parameter.resource_index);
                 buffer.size = std::max((parameter.array_size + 3) / 4, buffer.size);
+                if (container) {
+                    buffer.reg_block_size = container->size_in_f32;
+                    buffer.reg_start_offset = container->base_sa_offset;
+                    buffer.size = std::max(buffer.size, buffer.reg_block_size);
+                }
             }
             break;
         }
@@ -220,7 +229,7 @@ ProgramInput get_program_input(const SceGxmProgram &program) {
         program_input.uniform_buffers.push_back(buffer);
     }
 
-    auto default_ub_ite = std::find_if(program_input.uniform_buffers.begin(), program_input.uniform_buffers.end(), [](const shader::usse::UniformBuffer &buffer) {
+    auto default_ub_ite = std::ranges::find_if(program_input.uniform_buffers, [](const shader::usse::UniformBuffer &buffer) {
         return buffer.index == 14;
     });
 
@@ -308,7 +317,7 @@ ProgramInput get_program_input(const SceGxmProgram &program) {
         for (std::uint32_t i = 0; i < program.dependent_sampler_count; i++) {
             const std::uint32_t rsc_index = dependent_samplers[i].resource_index_layout_offset / 4;
 
-            const auto sampler = std::find_if(program_input.samplers.begin(), program_input.samplers.end(), [=](const auto &x) { return x.index == rsc_index; });
+            const auto sampler = std::ranges::find_if(program_input.samplers, [=](const auto &x) { return x.index == rsc_index; });
 
             Input item;
             item.type = DataType::UINT32;
@@ -461,6 +470,7 @@ DataType get_texture_component_type(SceGxmTextureFormat format) {
     case SCE_GXM_TEXTURE_BASE_FORMAT_PVRT4BPP:
     case SCE_GXM_TEXTURE_BASE_FORMAT_PVRTII2BPP:
     case SCE_GXM_TEXTURE_BASE_FORMAT_PVRTII4BPP:
+    case SCE_GXM_TEXTURE_BASE_FORMAT_ETC1:
     case SCE_GXM_TEXTURE_BASE_FORMAT_UBC1:
     case SCE_GXM_TEXTURE_BASE_FORMAT_UBC2:
     case SCE_GXM_TEXTURE_BASE_FORMAT_UBC3:
@@ -472,6 +482,8 @@ DataType get_texture_component_type(SceGxmTextureFormat format) {
     case SCE_GXM_TEXTURE_BASE_FORMAT_YUV420P3:
     case SCE_GXM_TEXTURE_BASE_FORMAT_YUV422:
         return DataType::UINT8;
+    default:
+        break;
     }
     return DataType::UNK;
 }

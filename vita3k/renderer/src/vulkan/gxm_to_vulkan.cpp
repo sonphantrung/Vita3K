@@ -182,14 +182,13 @@ vk::PolygonMode translate_polygon_mode(SceGxmPolygonMode polygon_mode) {
     }
 }
 vk::CullModeFlags translate_cull_mode(SceGxmCullMode cull_mode) {
-    // In gxm, the font face is always counter clockwise
     switch (cull_mode) {
     case SCE_GXM_CULL_NONE:
         return vk::CullModeFlagBits::eNone;
     case SCE_GXM_CULL_CW:
-        return vk::CullModeFlagBits::eBack;
-    case SCE_GXM_CULL_CCW:
         return vk::CullModeFlagBits::eFront;
+    case SCE_GXM_CULL_CCW:
+        return vk::CullModeFlagBits::eBack;
     default:
         LOG_ERROR("Unknown cull mode {}", log_hex(cull_mode));
         return vk::CullModeFlagBits::eNone;
@@ -363,6 +362,24 @@ static vk::ComponentMapping translate_swizzle4_abgr(SceGxmColorSwizzle4Mode mode
     }
 }
 
+// U1U5U5U5 is stored as eA1R5G5B5UnormPack16 (A in bit 15, R in bits 10-14, B in bits 0-4).
+// GXM names the fields from the most significant bit: ABGR is A1B5G5R5 and ARGB is A1R5G5B5.
+// RGBA/BGRA (U5U5U5U1) match ARGB/ABGR once their 1-bit field is moved to bit 15, which
+// is how their textures are uploaded (see texture::translate_swizzle).
+static vk::ComponentMapping translate_swizzle4_a1r5g5b5(SceGxmColorSwizzle4Mode mode) {
+    switch (mode) {
+    case SCE_GXM_COLOR_SWIZZLE4_ABGR:
+    case SCE_GXM_COLOR_SWIZZLE4_BGRA:
+        return swizzle_bgra;
+    case SCE_GXM_COLOR_SWIZZLE4_ARGB:
+    case SCE_GXM_COLOR_SWIZZLE4_RGBA:
+        return swizzle_rgba;
+    default:
+        LOG_ERROR("Unknown swizzle mode {}", log_hex(mode));
+        return {};
+    }
+}
+
 vk::ComponentMapping translate_swizzle(SceGxmColorFormat format) {
     const SceGxmColorBaseFormat base_format = gxm::get_base_format(format);
     const uint32_t swizzle = format & SCE_GXM_COLOR_SWIZZLE_MASK;
@@ -400,9 +417,10 @@ vk::ComponentMapping translate_swizzle(SceGxmColorFormat format) {
         return translate_swizzle4(static_cast<SceGxmColorSwizzle4Mode>(swizzle));
 
     case SCE_GXM_COLOR_BASE_FORMAT_U4U4U4U4:
-    // TODO: the swizzle for the following format is not fully supported
-    case SCE_GXM_COLOR_BASE_FORMAT_U1U5U5U5:
         return translate_swizzle4_abgr(static_cast<SceGxmColorSwizzle4Mode>(swizzle));
+
+    case SCE_GXM_COLOR_BASE_FORMAT_U1U5U5U5:
+        return translate_swizzle4_a1r5g5b5(static_cast<SceGxmColorSwizzle4Mode>(swizzle));
 
     default:
         LOG_ERROR("Unknown format {}", log_hex(base_format));
@@ -475,6 +493,14 @@ vk::Format translate_format(SceGxmColorBaseFormat format) {
         LOG_ERROR("Unknown format {}", log_hex(format));
         return {};
     }
+}
+
+vk::Format translate_surface_format(SceGxmColorBaseFormat base_format, bool support_native_rgba4, bool use_shader_interlock) {
+    // Interlock uses a typed rgba8 storage image; SPIR-V has no rgba4 image format.
+    if (base_format == SCE_GXM_COLOR_BASE_FORMAT_U4U4U4U4 && (!support_native_rgba4 || use_shader_interlock))
+        return vk::Format::eR8G8B8A8Unorm;
+
+    return translate_format(base_format);
 }
 } // namespace color
 
@@ -602,6 +628,30 @@ static vk::ComponentMapping translate_swizzle4_abgr(SceGxmTextureSwizzle4Mode mo
     }
 }
 
+// U1U5U5U5 is uploaded as eA1R5G5B5UnormPack16 (A in bit 15, R in bits 10-14, B in bits 0-4).
+// GXM names the fields from the most significant bit: ABGR is A1B5G5R5 and ARGB is A1R5G5B5.
+// The U5U5U5U1/U5U5U5X1 variants (RGBA, BGRA, RGB1, BGR1) keep their 1-bit field in bit 0;
+// the upload moves it to bit 15, which turns them into ARGB, ABGR, 1RGB and 1BGR.
+static vk::ComponentMapping translate_swizzle4_a1r5g5b5(SceGxmTextureSwizzle4Mode mode) {
+    switch (mode) {
+    case SCE_GXM_TEXTURE_SWIZZLE4_ABGR:
+    case SCE_GXM_TEXTURE_SWIZZLE4_BGRA:
+        return swizzle_bgra;
+    case SCE_GXM_TEXTURE_SWIZZLE4_ARGB:
+    case SCE_GXM_TEXTURE_SWIZZLE4_RGBA:
+        return swizzle_rgba;
+    case SCE_GXM_TEXTURE_SWIZZLE4_1BGR:
+    case SCE_GXM_TEXTURE_SWIZZLE4_BGR1:
+        return swizzle_bgr1;
+    case SCE_GXM_TEXTURE_SWIZZLE4_1RGB:
+    case SCE_GXM_TEXTURE_SWIZZLE4_RGB1:
+        return swizzle_rgb1;
+    default:
+        LOG_ERROR("Unknown swizzle mode {}", log_hex(mode));
+        return {};
+    }
+}
+
 static vk::ComponentMapping translate_swizzleyuv420(SceGxmTextureSwizzleYUV420Mode mode) {
     switch (mode) {
     case SCE_GXM_TEXTURE_SWIZZLE_YUV_CSC0:
@@ -670,6 +720,7 @@ vk::ComponentMapping translate_swizzle(SceGxmTextureFormat format) {
     case SCE_GXM_TEXTURE_BASE_FORMAT_S8S8S8:
     case SCE_GXM_TEXTURE_BASE_FORMAT_F11F11F10:
     case SCE_GXM_TEXTURE_BASE_FORMAT_SE5M9M9M9:
+    case SCE_GXM_TEXTURE_BASE_FORMAT_ETC1:
         return translate_swizzle3(static_cast<SceGxmTextureSwizzle3Mode>(swizzle));
 
     case SCE_GXM_TEXTURE_BASE_FORMAT_U5U6U5:
@@ -697,9 +748,10 @@ vk::ComponentMapping translate_swizzle(SceGxmTextureFormat format) {
         return translate_swizzle4(static_cast<SceGxmTextureSwizzle4Mode>(swizzle));
 
     case SCE_GXM_TEXTURE_BASE_FORMAT_U4U4U4U4:
-    // TODO: the following is not fully supported
-    case SCE_GXM_TEXTURE_BASE_FORMAT_U1U5U5U5:
         return translate_swizzle4_abgr(static_cast<SceGxmTextureSwizzle4Mode>(swizzle));
+
+    case SCE_GXM_TEXTURE_BASE_FORMAT_U1U5U5U5:
+        return translate_swizzle4_a1r5g5b5(static_cast<SceGxmTextureSwizzle4Mode>(swizzle));
 
     // YUV420.
     case SCE_GXM_TEXTURE_BASE_FORMAT_YUV420P2:
@@ -791,7 +843,7 @@ vk::Format translate_format(SceGxmTextureBaseFormat base_format) {
     case SCE_GXM_TEXTURE_BASE_FORMAT_U4U4U4U4:
         return vk::Format::eR4G4B4A4UnormPack16;
     case SCE_GXM_TEXTURE_BASE_FORMAT_U1U5U5U5:
-        // TODO: same as for the color format
+        // U5U5U5U1 variants are converted on upload, see translate_swizzle4_a1r5g5b5
         return vk::Format::eA1R5G5B5UnormPack16;
     case SCE_GXM_TEXTURE_BASE_FORMAT_U2U10U10U10:
         // TODO: same as for the color format
@@ -829,6 +881,9 @@ vk::Format translate_format(SceGxmTextureBaseFormat base_format) {
 
     case SCE_GXM_TEXTURE_BASE_FORMAT_UBC7:
         return vk::Format::eBc7UnormBlock;
+
+    case SCE_GXM_TEXTURE_BASE_FORMAT_ETC1:
+        return vk::Format::eEtc2R8G8B8UnormBlock;
 
 #define ASTC_FMT(b_x, b_y)                              \
     case SCE_GXM_TEXTURE_BASE_FORMAT_ASTC##b_x##x##b_y: \

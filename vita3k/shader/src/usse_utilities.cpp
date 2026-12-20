@@ -84,10 +84,10 @@ spv::Id finalize(spv::Builder &b, spv::Id first, spv::Id second, const Swizzle4 
     // Try to plant a composite construct
     for (auto i = 0; i < 4; i++) {
         if (dest_mask & (1 << i)) {
-            if ((int)swizz[i] >= (int)SwizzleChannel::C_0) {
+            if (static_cast<int>(swizz[i]) >= static_cast<int>(SwizzleChannel::C_0)) {
                 ops.push_back(get_correspond_constant_with_channel(b, swizz[i]));
             } else if (offset_is_const) {
-                int access_offset = offset_value % 4 + (int)swizz[i] - (int)SwizzleChannel::C_X;
+                int access_offset = offset_value % 4 + static_cast<int>(swizz[i]) - static_cast<int>(SwizzleChannel::C_X);
                 spv::Id access_base = first;
 
                 if (access_offset >= first_comp_count) {
@@ -106,7 +106,7 @@ spv::Id finalize(spv::Builder &b, spv::Id first, spv::Id second, const Swizzle4 
                     return spv::NoResult;
                 }
                 // do exactly as above, but in spirv
-                spv::Id delta = b.makeIntConstant((int)swizz[i] - (int)SwizzleChannel::C_X);
+                spv::Id delta = b.makeIntConstant(static_cast<int>(swizz[i]) - static_cast<int>(SwizzleChannel::C_X));
                 spv::Id access_offset = b.createBinOp(spv::OpIAdd, i32, offset, delta);
                 access_offset = b.createBinOp(spv::OpBitwiseAnd, i32, access_offset, b.makeIntConstant(3));
 
@@ -464,8 +464,15 @@ static spv::Function *make_f16_unpack_func(spv::Builder &b, const SpirvUtilFunct
 
     spv::Id extracted = f16_unpack_func->getParamId(0);
 
-    extracted = b.createUnaryOp(spv::OpBitcast, type_ui32, extracted);
-    extracted = b.createBuiltinCall(type_f32_v2, utils.std_builtins, GLSLstd450UnpackHalf2x16, { extracted });
+    if (features.use_f16_conversion) {
+        b.addCapability(spv::CapabilityFloat16);
+        const spv::Id type_f16_v2 = b.makeVectorType(b.makeFloatType(16), 2);
+        extracted = b.createUnaryOp(spv::OpBitcast, type_f16_v2, extracted);
+        extracted = b.createUnaryOp(spv::OpFConvert, type_f32_v2, extracted);
+    } else {
+        extracted = b.createUnaryOp(spv::OpBitcast, type_ui32, extracted);
+        extracted = b.createBuiltinCall(type_f32_v2, utils.std_builtins, GLSLstd450UnpackHalf2x16, { extracted });
+    }
 
     b.makeReturn(false, extracted);
     b.setBuildPoint(last_build_point);
@@ -488,11 +495,68 @@ static spv::Function *make_f16_pack_func(spv::Builder &b, const SpirvUtilFunctio
         decorations, &f16_pack_func_block);
     b.setupFunctionDebugInfo(f16_pack_func, "pack2xF16", { type_f32_v2 }, { "to_pack" });
 
-    f16_pack_func->addParamPrecision(0, spv::DecorationRelaxedPrecision);
     spv::Id extracted = f16_pack_func->getParamId(0);
 
-    // use packHalf2x16
-    extracted = b.createBuiltinCall(type_ui32, utils.std_builtins, GLSLstd450PackHalf2x16, { extracted });
+    // A Vita packs a finite value too large for a half to the largest half (65504) instead of
+    // infinity, though a value that rounds up to 65536 still gives infinity, and packs a NaN to
+    // 0x7FFF with its sign. Other values round to the nearest half. The checks use the bits of the
+    // value, so that no fast math can drop them.
+    // This is done with high accuracy only: on a Vega iGPU it doubled the GPU time of a frame (the clamp alone took a
+    // third more), for values that differ from the host's conversion only past 65504 or in the bits of a NaN.
+    if (!features.emulate_vita_precision) {
+        if (features.use_f16_conversion) {
+            b.addCapability(spv::CapabilityFloat16);
+            extracted = b.createUnaryOp(spv::OpBitcast, type_f32, b.createUnaryOp(spv::OpFConvert, b.makeVectorType(b.makeFloatType(16), 2), extracted));
+        } else {
+            extracted = b.createUnaryOp(spv::OpBitcast, type_f32, b.createBuiltinCall(type_ui32, utils.std_builtins, GLSLstd450PackHalf2x16, { extracted }));
+        }
+        b.makeReturn(false, extracted);
+        b.setBuildPoint(last_build_point);
+        return f16_pack_func;
+    }
+
+    const spv::Id type_ui32_v2 = b.makeVectorType(type_ui32, 2);
+    const spv::Id type_bool_v2 = b.makeVectorType(b.makeBoolType(), 2);
+    const auto uvec2_constant = [&](std::uint32_t value) {
+        const spv::Id scalar = b.makeUintConstant(value);
+        return b.makeCompositeConstant(type_ui32_v2, { scalar, scalar });
+    };
+    const spv::Id bits = b.createUnaryOp(spv::OpBitcast, type_ui32_v2, extracted);
+    const spv::Id magnitude = b.createBinOp(spv::OpBitwiseAnd, type_ui32_v2, bits, uvec2_constant(0x7FFFFFFF));
+    const spv::Id infinity = uvec2_constant(0x7F800000);
+    const spv::Id too_large = b.createBinOp(spv::OpLogicalAnd, type_bool_v2,
+        b.createBinOp(spv::OpUGreaterThanEqual, type_bool_v2, magnitude, uvec2_constant(0x47800000)), // 65536.0f
+        b.createBinOp(spv::OpULessThan, type_bool_v2, magnitude, infinity));
+    const spv::Id is_nan = b.createBinOp(spv::OpUGreaterThan, type_bool_v2, magnitude, infinity);
+    // The largest half as a float, with the sign of the value
+    const spv::Id largest = b.createUnaryOp(spv::OpBitcast, type_f32_v2,
+        b.createBinOp(spv::OpBitwiseOr, type_ui32_v2,
+            b.createBinOp(spv::OpBitwiseAnd, type_ui32_v2, bits, uvec2_constant(0x80000000)), uvec2_constant(0x477FE000)));
+    extracted = b.createTriOp(spv::OpSelect, type_f32_v2, too_large, largest, extracted);
+
+    if (features.use_f16_conversion) {
+        b.addCapability(spv::CapabilityFloat16);
+        const spv::Id type_f16_v2 = b.makeVectorType(b.makeFloatType(16), 2);
+        extracted = b.createUnaryOp(spv::OpFConvert, type_f16_v2, extracted);
+        extracted = b.createUnaryOp(spv::OpBitcast, type_ui32, extracted);
+    } else {
+        // use packHalf2x16
+        extracted = b.createBuiltinCall(type_ui32, utils.std_builtins, GLSLstd450PackHalf2x16, { extracted });
+    }
+
+    // Each half of the result, with 0x7FFF and the sign for a NaN
+    const spv::Id halves = b.createBinOp(spv::OpShiftRightLogical, type_ui32_v2,
+        b.createCompositeConstruct(type_ui32_v2, { extracted, extracted }),
+        b.makeCompositeConstant(type_ui32_v2, { b.makeUintConstant(0), b.makeUintConstant(16) }));
+    const spv::Id nan_halves = b.createBinOp(spv::OpBitwiseOr, type_ui32_v2,
+        b.createBinOp(spv::OpBitwiseAnd, type_ui32_v2,
+            b.createBinOp(spv::OpShiftRightLogical, type_ui32_v2, bits, uvec2_constant(16)), uvec2_constant(0x8000)),
+        uvec2_constant(0x7FFF));
+    const spv::Id fixed_halves = b.createBinOp(spv::OpBitwiseAnd, type_ui32_v2,
+        b.createTriOp(spv::OpSelect, type_ui32_v2, is_nan, nan_halves, halves), uvec2_constant(0xFFFF));
+    extracted = b.createBinOp(spv::OpBitwiseOr, type_ui32,
+        b.createCompositeExtract(fixed_halves, type_ui32, 0),
+        b.createBinOp(spv::OpShiftLeftLogical, type_ui32, b.createCompositeExtract(fixed_halves, type_ui32, 1), b.makeUintConstant(16)));
     extracted = b.createUnaryOp(spv::OpBitcast, type_f32, extracted);
 
     b.makeReturn(false, extracted);
@@ -542,14 +606,14 @@ static spv::Function *make_fetch_memory_func_for_array(spv::Builder &b, spv::Id 
     spv::Id rem_in_bits = b.createBinOp(spv::OpIMul, type_i32, rem, eight_cst);
     spv::Id rem_inv_in_bits = b.createBinOp(spv::OpIMul, type_i32, rem_inv, eight_cst);
 
-    spv::Id src = b.createLoad(utils::create_access_chain(b, spv::StorageClassStorageBuffer, buffer_container, { b.makeIntConstant(info.index_in_container), base_vector, base_offset }), spv::NoPrecision);
+    spv::Id src = b.createLoad(utils::create_access_chain(b, b.getStorageClass(buffer_container), buffer_container, { b.makeIntConstant(info.index_in_container), base_vector, base_offset }), spv::NoPrecision);
 
     spv::Id friend_offset = b.createBinOp(spv::OpIAdd, type_i32, base_offset, one_cst);
     spv::Id friend_vector = b.createBinOp(spv::OpIAdd, type_i32, base_vector, b.createBinOp(spv::OpSDiv, type_i32, friend_offset, b.makeIntConstant(4)));
 
     friend_offset = b.createBinOp(spv::OpSRem, type_i32, friend_offset, four_cst);
 
-    spv::Id src_friend = b.createLoad(utils::create_access_chain(b, spv::StorageClassStorageBuffer, buffer_container, { b.makeIntConstant(info.index_in_container), friend_vector, friend_offset }), spv::NoPrecision);
+    spv::Id src_friend = b.createLoad(utils::create_access_chain(b, b.getStorageClass(buffer_container), buffer_container, { b.makeIntConstant(info.index_in_container), friend_vector, friend_offset }), spv::NoPrecision);
     spv::Id src_casted = b.createUnaryOp(spv::OpBitcast, type_ui32, src);
     spv::Id src_friend_casted = b.createUnaryOp(spv::OpBitcast, type_ui32, src_friend);
 
@@ -1056,10 +1120,22 @@ spv::Id load(spv::Builder &b, const SpirvShaderParameters &params, SpirvUtilFunc
         return result;
     }
 
+    // global register 16 has its bit 0 set for back facing primitives (counter-clockwise in GXM)
+    if ((op.bank == RegisterBank::GLOBAL) && (op.num == 16) && (params.front_facing_id != spv::NoResult) && is_integer_data_type(op.type)) {
+        const bool is_signed = is_signed_integer_data_type(op.type);
+        const spv::Id type = is_signed ? b.makeIntType(32) : b.makeUintType(32);
+        const spv::Id front_facing = b.createLoad(params.front_facing_id, spv::NoPrecision);
+        const spv::Id back = b.createTriOp(spv::OpSelect, type, front_facing,
+            is_signed ? b.makeIntConstant(0) : b.makeUintConstant(0), is_signed ? b.makeIntConstant(1) : b.makeUintConstant(1));
+        if (dest_comp_count == 1)
+            return apply_modifiers(b, utils, op.flags, back);
+        return apply_modifiers(b, utils, op.flags, b.createCompositeConstruct(b.makeVectorType(type, static_cast<int>(dest_comp_count)), std::vector<spv::Id>(dest_comp_count, back)));
+    }
+
     if (op.bank == RegisterBank::IMMEDIATE || !get_reg_bank(params, op.bank)) {
         if (op.bank != RegisterBank::INDEXED1 && op.bank != RegisterBank::INDEXED2) {
             if (dest_comp_count == 1) {
-                if ((int)op.swizzle[0] >= (int)SwizzleChannel::C_0) {
+                if (static_cast<int>(op.swizzle[0]) >= static_cast<int>(SwizzleChannel::C_0)) {
                     return get_correspond_constant_with_channel(b, op.swizzle[0]);
                 }
             }
@@ -1098,7 +1174,7 @@ spv::Id load(spv::Builder &b, const SpirvShaderParameters &params, SpirvUtilFunc
         const Imm2 bank_enc = (op.num >> 5) & 0b11;
         const Imm5 add_off = (op.num & 0b11111) + shift_offset;
 
-        const std::int8_t idx_off = (int)op.bank - (int)RegisterBank::INDEXED1;
+        const std::int8_t idx_off = static_cast<int>(op.bank) - static_cast<int>(RegisterBank::INDEXED1);
 
         switch (bank_enc) {
         case 0: {
@@ -1381,6 +1457,14 @@ void store(spv::Builder &b, const SpirvShaderParameters &params, SpirvUtilFuncti
     // But for unit size smaller than float, we have to start from the beginning in float unit.
     const int num_comp_in_float = get_packed_component_count(dest.type);
     nearest_swizz_on = nearest_swizz_on / num_comp_in_float * num_comp_in_float;
+    // and stop after the last word written: the words after it keep their bits
+    int last_swizz_on = nearest_swizz_on;
+    for (int i = 3; i >= 0; i--) {
+        if (dest_mask & (1 << i)) {
+            last_swizz_on = i;
+            break;
+        }
+    }
 
     if (dest.type != DataType::F32) {
         std::vector<spv::Id> composites;
@@ -1388,7 +1472,7 @@ void store(spv::Builder &b, const SpirvShaderParameters &params, SpirvUtilFuncti
         int source_value_taken_count = 0;
 
         // We need to pack source
-        for (auto i = 0; i < 4 - nearest_swizz_on; i += num_comp_in_float) {
+        for (auto i = 0; i < last_swizz_on + 1 - nearest_swizz_on; i += num_comp_in_float) {
             // Shuffle to get the type out
             std::vector<spv::Id> ops;
             for (auto j = 0; j < num_comp_in_float; j++) {
@@ -1396,7 +1480,7 @@ void store(spv::Builder &b, const SpirvShaderParameters &params, SpirvUtilFuncti
                     if (b.isScalar(source) || total_comp_source == 1) {
                         ops.push_back(source);
                     } else {
-                        ops.push_back(b.createOp(spv::OpVectorExtractDynamic, vec_comp_type, { source, b.makeIntConstant(std::min(source_value_taken_count++, (int)total_comp_source - 1)) }));
+                        ops.push_back(b.createOp(spv::OpVectorExtractDynamic, vec_comp_type, { source, b.makeIntConstant(std::min(source_value_taken_count++, static_cast<int>(total_comp_source) - 1)) }));
                     }
                 } else {
                     if (elem == spv::NoResult) {
@@ -1413,7 +1497,7 @@ void store(spv::Builder &b, const SpirvShaderParameters &params, SpirvUtilFuncti
                 }
             }
 
-            spv::Id result_type = utils::make_vector_or_scalar_type(b, vec_comp_type, (int)ops.size());
+            spv::Id result_type = utils::make_vector_or_scalar_type(b, vec_comp_type, static_cast<int>(ops.size()));
             spv::Id result = ops.size() == 1 ? ops[0] : b.createCompositeConstruct(result_type, ops);
             result = pack_one(b, utils, features, result, dest.type);
 

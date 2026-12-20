@@ -76,8 +76,9 @@ void convert_yuv_to_rgb(const uint8_t *yuv, uint8_t *rgba, uint32_t frame_width,
     sws_freeContext(context);
 }
 
-void convert_rgb_to_yuv(const uint8_t *rgba, uint8_t *yuv, uint32_t width, uint32_t height, const DecoderColorSpace color_space, int32_t in_pitch) {
+void convert_rgb_to_yuv(const uint8_t *rgba, uint8_t *yuv, uint32_t width, uint32_t height, const DecoderColorSpace color_space, bool is_bgra, int32_t in_pitch) {
     AVPixelFormat format = AV_PIX_FMT_NONE;
+    const AVPixelFormat input_format = is_bgra ? AV_PIX_FMT_BGRA : AV_PIX_FMT_RGBA;
     int strides_divisor = 1;
     int slice_position = 8;
 
@@ -102,7 +103,7 @@ void convert_rgb_to_yuv(const uint8_t *rgba, uint8_t *yuv, uint32_t width, uint3
         return;
     }
 
-    SwsContext *context = sws_getContext(width, height, AV_PIX_FMT_RGBA, width, height, format,
+    SwsContext *context = sws_getContext(width, height, input_format, width, height, format,
         SWS_FULL_CHR_H_INT | SWS_ACCURATE_RND, nullptr, nullptr, nullptr);
     assert(context);
 
@@ -194,7 +195,7 @@ int convert_yuv_to_jpeg(const uint8_t *yuv, uint8_t *jpeg, uint32_t width, uint3
 
     context->qmin = 1;
 
-    int ret = avcodec_open2(context, codec, NULL);
+    int ret = avcodec_open2(context, codec, nullptr);
     assert(ret >= 0);
 
     AVFrame *frame = av_frame_alloc();
@@ -215,7 +216,7 @@ int convert_yuv_to_jpeg(const uint8_t *yuv, uint8_t *jpeg, uint32_t width, uint3
 
     ret = avcodec_receive_packet(context, pkt);
     if (ret < 0) {
-        av_packet_unref(pkt);
+        av_packet_free(&pkt);
         av_frame_free(&frame);
         avcodec_free_context(&context);
         return ret;
@@ -223,10 +224,10 @@ int convert_yuv_to_jpeg(const uint8_t *yuv, uint8_t *jpeg, uint32_t width, uint3
 
     const AVBitStreamFilter *bsf = av_bsf_get_by_name("mjpeg2jpeg");
 
-    AVBSFContext *bsf_ctx = NULL;
+    AVBSFContext *bsf_ctx = nullptr;
     ret = av_bsf_alloc(bsf, &bsf_ctx);
     if (ret < 0) {
-        av_packet_unref(pkt);
+        av_packet_free(&pkt);
         av_frame_free(&frame);
         avcodec_free_context(&context);
         return ret;
@@ -236,7 +237,7 @@ int convert_yuv_to_jpeg(const uint8_t *yuv, uint8_t *jpeg, uint32_t width, uint3
     ret = av_bsf_init(bsf_ctx);
     if (ret < 0) {
         av_bsf_free(&bsf_ctx);
-        av_packet_unref(pkt);
+        av_packet_free(&pkt);
         av_frame_free(&frame);
         avcodec_free_context(&context);
         return ret;
@@ -245,7 +246,7 @@ int convert_yuv_to_jpeg(const uint8_t *yuv, uint8_t *jpeg, uint32_t width, uint3
     ret = av_bsf_send_packet(bsf_ctx, pkt);
     if (ret < 0) {
         av_bsf_free(&bsf_ctx);
-        av_packet_unref(pkt);
+        av_packet_free(&pkt);
         av_frame_free(&frame);
         avcodec_free_context(&context);
         return ret;
@@ -259,7 +260,7 @@ int convert_yuv_to_jpeg(const uint8_t *yuv, uint8_t *jpeg, uint32_t width, uint3
     }
 
     av_bsf_free(&bsf_ctx);
-    av_packet_unref(pkt);
+    av_packet_free(&pkt);
     av_frame_free(&frame);
     avcodec_free_context(&context);
     if (size > max_size || ret < 0) {

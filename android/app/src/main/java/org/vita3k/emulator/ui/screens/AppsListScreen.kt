@@ -111,7 +111,8 @@ fun AppsListScreen(
     onOpenTrophyManager: () -> Unit = {},
     onOpenUserManagement: () -> Unit = {},
     onOpenWelcomeScreen: () -> Unit = {},
-    onOpenCustomConfig: (AppInfo) -> Unit = {}
+    onOpenCustomConfig: (AppInfo) -> Unit = {},
+    onCreateAppShortcut: (AppInfo) -> Unit = {}
 ) {
     var showSearchBar by remember { mutableStateOf(false) }
     var showFilterSheet by remember { mutableStateOf(false) }
@@ -331,6 +332,10 @@ fun AppsListScreen(
             onCustomConfig = {
                 selectedAppForActions = null
                 onOpenCustomConfig(app)
+            },
+            onCreateShortcut = {
+                selectedAppForActions = null
+                onCreateAppShortcut(app)
             }
         )
     }
@@ -478,7 +483,7 @@ private data class ParsedAppVersion(
 )
 
 private const val ABOUT_DESCRIPTION_HTML =
-    """Vita3K is the world's first functional PS Vita and PS TV emulator, open source and written in C++ for Windows, Linux, macOS, and Android. Visit <a href="https://vita3k.org/quickstart.html">vita3k.org</a> for more info, browse the project on <a href="https://github.com/Vita3K/Vita3K">GitHub</a> if you want to contribute, or support us on <a href="https://ko-fi.com/vita3k">Ko-fi</a>."""
+    """Vita3K is the world's first functional PS Vita and PS TV emulator, open source and written in C++ for Windows, Linux, macOS, and Android. Visit <a href="https://vita3k.org/quickstart">vita3k.org</a> for more info, browse the project on <a href="https://github.com/Vita3K/Vita3K">GitHub</a> if you want to contribute, or support us on <a href="https://ko-fi.com/vita3k">Ko-fi</a>."""
 
 private const val ABOUT_CREDIT_HTML =
     """Icon by <a href="https://gordonmackayillustration.blogspot.com">Gordon Mackay</a>."""
@@ -1148,7 +1153,8 @@ private fun AppActionsDialog(
     onDismiss: () -> Unit,
     onActionSelected: (AppAction) -> Unit,
     onShowInfo: () -> Unit,
-    onCustomConfig: () -> Unit = {}
+    onCustomConfig: () -> Unit = {},
+    onCreateShortcut: () -> Unit = {}
 ) {
     var showDeleteSubmenu by remember { mutableStateOf(false) }
 
@@ -1217,6 +1223,18 @@ private fun AppActionsDialog(
                 )
             },
             onClick = { onCustomConfig() }
+        )
+        AppMenuRow(
+            label = stringResource(R.string.app_menu_create_shortcut),
+            icon = {
+                Icon(
+                    Icons.Default.Add,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
+                )
+            },
+            onClick = { onCreateShortcut() }
         )
 
         // Other actions (reset last played, etc.)

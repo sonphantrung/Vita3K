@@ -27,15 +27,13 @@
 #include <config/version.h>
 #include <emuenv/state.h>
 #include <io/state.h>
+#include <mem/util.h>
 #include <packages/license.h>
 #include <packages/sce_types.h>
 #include <renderer/state.h>
 #include <util/log.h>
-
-#include <include/cpu.h>
-#include <include/environment.h>
-
-#include <SDL3/SDL_cpuinfo.h>
+#include <util/string_utils.h>
+#include <util/sysinfo.h>
 
 #include <QApplication>
 #include <QClipboard>
@@ -49,11 +47,14 @@
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QScrollArea>
+#include <QSysInfo>
 #include <QUrl>
 #include <QVBoxLayout>
 
 #include <fmt/format.h>
 #include <pugixml.hpp>
+
+#include <cmath>
 
 static const char *ISSUES_URL = "https://github.com/Vita3K/compatibility/issues";
 
@@ -72,6 +73,10 @@ static QString compat_state_string(CompatibilityState state) {
 
 static QString url_encode(const QString &input) {
     return QString(input.toUtf8().toPercentEncoding());
+}
+
+static std::string url_encode(const std::string &input) {
+    return url_encode(QString::fromStdString(input)).toStdString();
 }
 
 static quint64 directory_size(const QString &path) {
@@ -119,6 +124,7 @@ void AppsListContextMenu::build_single(const app::AppEntry &app) {
     add_compat_actions(app);
     add_copy_info_actions(app);
     add_custom_config_actions(app);
+    add_cheat_actions(app);
     addSeparator();
     add_open_folder_actions(app);
     addSeparator();
@@ -135,6 +141,7 @@ AppsListContextMenu::AppPaths AppsListContextMenu::make_app_paths(const app::App
         .app = m_emuenv.vita_fs_path / "ux0/app" / app.path,
         .save_data = m_emuenv.vita_fs_path / "ux0/user" / m_emuenv.io.user_id / "savedata" / app.savedata,
         .patch = m_emuenv.shared_path / "patch" / title_id,
+        .cheats = m_emuenv.cheat_path,
         .addcont = m_emuenv.vita_fs_path / "ux0/addcont" / app.addcont,
         .license = m_emuenv.vita_fs_path / "ux0/license" / title_id,
         .shader_cache = m_emuenv.cache_path / "shaders" / title_id,
@@ -142,6 +149,7 @@ AppsListContextMenu::AppPaths AppsListContextMenu::make_app_paths(const app::App
         .shader_log_alt = m_emuenv.log_path / "shaderlog" / title_id,
         .export_textures = m_emuenv.shared_path / "textures/export" / title_id,
         .import_textures = m_emuenv.shared_path / "textures/import" / title_id,
+        .screenshots = m_emuenv.shared_path / "screenshots" / string_utils::remove_special_chars(app.title),
     };
 }
 
@@ -212,7 +220,7 @@ void AppsListContextMenu::add_compat_actions(const app::AppEntry &app) {
         connect(check, &QAction::triggered, this, [title_id, &app] {
             const std::string url = title_id.starts_with("PCS")
                 ? "https://vita3k.org/compatibility?g=" + title_id
-                : "https://github.com/Vita3K/homebrew-compatibility/issues?q=" + app.title;
+                : "https://github.com/Vita3K/homebrew-compatibility/issues?q=" + url_encode(app.title);
             QDesktopServices::openUrl(QUrl(QString::fromStdString(url)));
         });
     } else {
@@ -262,23 +270,21 @@ void AppsListContextMenu::add_compat_actions(const app::AppEntry &app) {
                     "- GPU: {}\n"
                     "- RAM: {} GB",
                     user ? user : "?",
-                    CppCommon::Environment::OSVersion(),
-                    CppCommon::CPU::Architecture(),
+                    QSysInfo::prettyProductName().toStdString(),
+                    util::get_system_info(),
                     gpu_name,
-                    SDL_GetSystemRAM() / 1000);
+                    std::lround(util::get_total_memory() / static_cast<float>(GiB(1))));
                 QApplication::clipboard()->setText(QString::fromStdString(summary));
             });
         } else {
             auto *create_report = compat_menu->addAction(tr("Create State Report"));
             connect(create_report, &QAction::triggered, this, [this, &app, title_id] {
-                const auto title = url_encode(QString::fromStdString(app.title));
-
                 const auto app_summary = fmt::format(
                     "%23 App summary%0A"
                     "- App name: {}%0A"
                     "- App serial: {}%0A"
                     "- App version: {}",
-                    app.title, title_id, app.app_ver);
+                    url_encode(app.title), title_id, app.app_ver);
 
                 const auto vita3k_summary = fmt::format(
                     "%23 Vita3K summary%0A"
@@ -305,11 +311,11 @@ void AppsListContextMenu::add_compat_actions(const app::AppEntry &app) {
                     "- CPU: {}%0A"
                     "- GPU: {}%0A"
                     "- RAM: {} GB",
-                    user ? user : "?",
-                    CppCommon::Environment::OSVersion(),
-                    CppCommon::CPU::Architecture(),
-                    gpu_name,
-                    SDL_GetSystemRAM() / 1000);
+                    url_encode(std::string(user ? user : "?")),
+                    url_encode(QSysInfo::prettyProductName().toStdString()),
+                    url_encode(util::get_system_info()),
+                    url_encode(gpu_name),
+                    std::lround(util::get_total_memory() / static_cast<float>(GiB(1))));
 
                 const auto rest = "%23 Issues%0A<!-- Summary of problems -->%0A%0A"
                                   "%23 Screenshots%0A![image](https://?)%0A%0A"
@@ -320,7 +326,7 @@ void AppsListContextMenu::add_compat_actions(const app::AppEntry &app) {
 
                 const auto url = fmt::format(
                     "{}/new?assignees=&labels=&projects=&template=1-ISSUE_TEMPLATE.md&title={} [{}]&body={}%0A%0A{}%0A%0A{}%0A%0A{}",
-                    ISSUES_URL, title.toStdString(), title_id,
+                    ISSUES_URL, url_encode(app.title), title_id,
                     app_summary, vita3k_summary, test_env, rest);
 
                 QDesktopServices::openUrl(QUrl(QString::fromStdString(url)));
@@ -390,6 +396,13 @@ void AppsListContextMenu::add_custom_config_actions(const app::AppEntry &app) {
     }
 }
 
+void AppsListContextMenu::add_cheat_actions(const app::AppEntry &app) {
+    auto *cheats = addAction(tr("Manage Cheats"));
+    connect(cheats, &QAction::triggered, this, [this, &app] {
+        emit manage_cheats_requested(app);
+    });
+}
+
 void AppsListContextMenu::add_open_folder_actions(const app::AppEntry &app) {
     auto *open_menu = addMenu(tr("Open Folder"));
 
@@ -409,6 +422,13 @@ void AppsListContextMenu::add_open_folder_actions(const app::AppEntry &app) {
         auto *a = open_menu->addAction(tr("Patch"));
         connect(a, &QAction::triggered, this, [this] {
             gui::utils::open_dir(m_paths.patch);
+        });
+    }
+
+    if (fs::exists(m_paths.cheats)) {
+        auto *a = open_menu->addAction(tr("Cheats"));
+        connect(a, &QAction::triggered, this, [this] {
+            gui::utils::open_dir(m_paths.cheats);
         });
     }
 
@@ -456,6 +476,13 @@ void AppsListContextMenu::add_open_folder_actions(const app::AppEntry &app) {
             gui::utils::open_dir(m_paths.import_textures);
         });
     }
+
+    if (fs::exists(m_paths.screenshots)) {
+        auto *a = open_menu->addAction(tr("Screenshots"));
+        connect(a, &QAction::triggered, this, [this] {
+            gui::utils::open_dir(m_paths.screenshots);
+        });
+    }
 }
 
 void AppsListContextMenu::add_delete_actions(const app::AppEntry &app) {
@@ -485,11 +512,9 @@ void AppsListContextMenu::add_delete_actions(const app::AppEntry &app) {
                 tr("Are you sure you want to delete the save data?"),
                 QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
             if (r == QMessageBox::Yes) {
-                try {
-                    fs::remove_all(m_paths.save_data);
-                } catch (const std::exception &e) {
-                    LOG_WARN("Failed to remove {}: {}", m_paths.save_data, e.what());
-                }
+                std::error_code error;
+                fs_utils::remove_tree(m_paths.save_data, error);
+                LOG_WARN_IF(error, "Failed to remove {}: {}", m_paths.save_data, error.message());
             }
         });
     }
@@ -502,11 +527,9 @@ void AppsListContextMenu::add_delete_actions(const app::AppEntry &app) {
                 tr("Are you sure you want to delete the patch data?"),
                 QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
             if (r == QMessageBox::Yes) {
-                try {
-                    fs::remove_all(m_paths.patch);
-                } catch (const std::exception &e) {
-                    LOG_WARN("Failed to remove {}: {}", m_paths.patch, e.what());
-                }
+                std::error_code error;
+                fs_utils::remove_tree(m_paths.patch, error);
+                LOG_WARN_IF(error, "Failed to remove {}: {}", m_paths.patch, error.message());
             }
         });
     }
@@ -519,11 +542,9 @@ void AppsListContextMenu::add_delete_actions(const app::AppEntry &app) {
                 tr("Are you sure you want to delete the DLC data?"),
                 QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
             if (r == QMessageBox::Yes) {
-                try {
-                    fs::remove_all(m_paths.addcont);
-                } catch (const std::exception &e) {
-                    LOG_WARN("Failed to remove {}: {}", m_paths.addcont, e.what());
-                }
+                std::error_code error;
+                fs_utils::remove_tree(m_paths.addcont, error);
+                LOG_WARN_IF(error, "Failed to remove {}: {}", m_paths.addcont, error.message());
             }
         });
     }
@@ -536,11 +557,9 @@ void AppsListContextMenu::add_delete_actions(const app::AppEntry &app) {
                 tr("Are you sure you want to delete the license?"),
                 QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
             if (r == QMessageBox::Yes) {
-                try {
-                    fs::remove_all(m_paths.license);
-                } catch (const std::exception &e) {
-                    LOG_WARN("Failed to remove {}: {}", m_paths.license, e.what());
-                }
+                std::error_code error;
+                fs_utils::remove_tree(m_paths.license, error);
+                LOG_WARN_IF(error, "Failed to remove {}: {}", m_paths.license, error.message());
             }
         });
     }
@@ -604,7 +623,8 @@ void AppsListContextMenu::add_misc_actions(const app::AppEntry &app) {
 
     auto *reset_time = other_menu->addAction(tr("Reset Last Time Played"));
     connect(reset_time, &QAction::triggered, this, [this, &app] {
-        app::reset_last_time_app_used(m_emuenv, app.path);
+        if (!app::reset_last_time_app_used(m_emuenv, app.path))
+            QMessageBox::warning(parentWidget(), tr("Reset Last Time Played"), tr("The reset could not be saved, see the log for details."));
         emit refresh_requested();
     });
 

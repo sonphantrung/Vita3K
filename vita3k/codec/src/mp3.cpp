@@ -200,9 +200,3 @@ Mp3DecoderState::Mp3DecoderState(uint32_t channels) {
     int err = avcodec_open2(context, codec, nullptr);
     assert(err == 0);
 }
-
-Mp3DecoderState::~Mp3DecoderState() {
-    avcodec_free_context(&context);
-
-    context = nullptr;
-}

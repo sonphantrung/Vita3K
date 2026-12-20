@@ -44,7 +44,7 @@ WelcomeDialog::WelcomeDialog(EmuEnvState &emuenv, bool is_manual_show, QWidget *
         setAttribute(Qt::WA_DeleteOnClose);
 
     m_ui->icon_label->setPixmap(
-        QPixmap(":/Vita3K.png").scaled(72, 72, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+        QPixmap(":/org.vita3k.vita3k.svg").scaled(72, 72, Qt::KeepAspectRatio, Qt::SmoothTransformation));
 
     m_ui->label_desc->setTextFormat(Qt::PlainText);
     m_ui->label_desc->setText(tr(
@@ -55,7 +55,7 @@ WelcomeDialog::WelcomeDialog(EmuEnvState &emuenv, bool is_manual_show, QWidget *
     m_ui->label_info->setText(tr(
         "<div align=\"center\">To get started, please install all PS Vita firmware files.<br><br>"
         "A comprehensive guide on how to set up Vita3K can be found on the "
-        "<a href=\"https://vita3k.org/quickstart.html\">Quickstart</a> page.<br>"
+        "<a href=\"https://vita3k.org/quickstart\">Quickstart</a> page.<br>"
         "Consult the Commercial game and Homebrew compatibility lists to see what currently runs.<br><br>"
         "Contributions are welcome! <a href=\"https://github.com/Vita3K/Vita3K\">GitHub</a><br>"
         "Additional support can be found in the #help channel on "
@@ -156,10 +156,10 @@ WelcomeDialog::WelcomeDialog(EmuEnvState &emuenv, bool is_manual_show, QWidget *
     }
 
     connect(m_ui->commercial_compatibility_list, &QPushButton::clicked, this, [] {
-        QDesktopServices::openUrl(QUrl(QStringLiteral("https://vita3k.org/compatibility.html")));
+        QDesktopServices::openUrl(QUrl(QStringLiteral("https://vita3k.org/compatibility")));
     });
     connect(m_ui->homebrew_compatibility_list, &QPushButton::clicked, this, [] {
-        QDesktopServices::openUrl(QUrl(QStringLiteral("https://vita3k.org/compatibility-homebrew.html")));
+        QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/Vita3K/homebrew-compatibility")));
     });
 
     m_ui->show_at_startup->setChecked(emuenv.cfg.show_welcome);

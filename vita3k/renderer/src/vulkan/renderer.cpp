@@ -39,7 +39,10 @@
 
 #include <algorithm>
 #include <mutex>
+#include <set>
+#include <string_view>
 #include <unordered_set>
+#include <vector>
 
 #ifdef __APPLE__
 #include <MoltenVK/mvk_vulkan.h>
@@ -76,6 +79,19 @@ decltype(AHardwareBuffer_allocate) *_AHardwareBuffer_allocate;
 decltype(AHardwareBuffer_lock) *_AHardwareBuffer_lock;
 decltype(AHardwareBuffer_unlock) *_AHardwareBuffer_unlock;
 decltype(AHardwareBuffer_release) *_AHardwareBuffer_release;
+#endif
+
+#ifdef __APPLE__
+static vk::InstanceCreateFlags configure_portability_enumeration(std::vector<const char *> &extensions, bool supported) {
+    std::erase_if(extensions, [](const char *name) {
+        return std::string_view(name) == vk::KHRPortabilityEnumerationExtensionName;
+    });
+    if (!supported)
+        return {};
+
+    extensions.push_back(vk::KHRPortabilityEnumerationExtensionName);
+    return vk::InstanceCreateFlagBits::eEnumeratePortabilityKHR;
+}
 #endif
 
 static void debug_log_message(std::string_view msg) {
@@ -212,7 +228,7 @@ static bool detect_patch_bcn(bool *support_dxt) {
 
 #if defined(__FreeBSD__)
 static bool has_instance_extension(const std::vector<vk::ExtensionProperties> &available_extensions, const std::string_view target_name) {
-    return std::find_if(available_extensions.begin(), available_extensions.end(), [&](const vk::ExtensionProperties &ext) {
+    return std::ranges::find_if(available_extensions, [&](const vk::ExtensionProperties &ext) {
         return std::string_view(ext.extensionName.data()) == target_name;
     }) != available_extensions.end();
 }
@@ -359,6 +375,7 @@ VKState::VKState(int gpu_idx)
 
 bool VKState::init() {
     shader_version = fmt::format("v{}", shader::CURRENT_VERSION);
+    features.use_mask_bit = true;
     return true;
 }
 
@@ -392,18 +409,24 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
 
         std::vector<const char *> instance_extensions;
         instance_extensions.reserve(8);
-        instance_extensions.push_back(vk::KHRSurfaceExtensionName);
-#ifdef _WIN32
-        instance_extensions.push_back(vk::KHRWin32SurfaceExtensionName);
-#elif defined(__APPLE__)
-        instance_extensions.push_back(vk::EXTMetalSurfaceExtensionName);
-#elif defined(__ANDROID__)
-        instance_extensions.push_back(vk::KHRAndroidSurfaceExtensionName);
-#else
         auto *frame_host = this->renderer::State::frame;
-        if (!select_linux_surface_extension(*this, frame_host->handle(), instance_extensions))
-            return false;
+        if (const auto *provider = frame_host->vulkan_surface_provider()) {
+            instance_extensions = provider->instance_extensions();
+            if (instance_extensions.empty()) {
+                LOG_ERROR("The window gave no Vulkan instance extensions for its surface");
+                return false;
+            }
+        } else {
+            instance_extensions.push_back(vk::KHRSurfaceExtensionName);
+#ifdef _WIN32
+            instance_extensions.push_back(vk::KHRWin32SurfaceExtensionName);
+#elif defined(__APPLE__)
+            instance_extensions.push_back(vk::EXTMetalSurfaceExtensionName);
+#elif !defined(__ANDROID__)
+            if (!select_linux_surface_extension(*this, frame_host->handle(), instance_extensions))
+                return false;
 #endif
+        }
 
         const std::set<std::string> optional_instance_extensions = {
             vk::KHRGetPhysicalDeviceProperties2ExtensionName,
@@ -415,6 +438,9 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
 #endif
         };
         bool has_layer_settings_extension = false;
+#ifdef __APPLE__
+        bool has_portability_extension = false;
+#endif
         for (const vk::ExtensionProperties &prop : vk::enumerateInstanceExtensionProperties()) {
             auto ite = optional_instance_extensions.find(prop.extensionName);
             if (ite != optional_instance_extensions.end()) {
@@ -422,9 +448,15 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
 #ifdef __APPLE__
                 if (*ite == vk::EXTLayerSettingsExtensionName)
                     has_layer_settings_extension = true;
+                if (*ite == vk::KHRPortabilityEnumerationExtensionName)
+                    has_portability_extension = true;
 #endif
             }
         }
+
+#ifdef __APPLE__
+        const auto portability_flags = configure_portability_enumeration(instance_extensions, has_portability_extension);
+#endif
 
         // look if we can use the validation layer
         bool has_validation_layer = false;
@@ -486,8 +518,8 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
 
         vk::InstanceCreateInfo instance_info{
 #ifdef __APPLE__
-            .flags = vk::InstanceCreateFlagBits::eEnumeratePortabilityKHR,
             .pNext = instance_create_pnext,
+            .flags = portability_flags,
 #endif
             .pApplicationInfo = &app_info,
         };
@@ -561,6 +593,24 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
         physical_device_memory = physical_device.getMemoryProperties();
         physical_device_queue_families = physical_device.getQueueFamilyProperties();
 
+        const auto rgba4_features = physical_device.getFormatProperties(vk::Format::eR4G4B4A4UnormPack16).optimalTilingFeatures;
+        const auto required_rgba4_features = vk::FormatFeatureFlagBits::eSampledImage | vk::FormatFeatureFlagBits::eSampledImageFilterLinear
+            | vk::FormatFeatureFlagBits::eColorAttachment | vk::FormatFeatureFlagBits::eColorAttachmentBlend
+            | vk::FormatFeatureFlagBits::eBlitSrc | vk::FormatFeatureFlagBits::eBlitDst;
+        const auto rgba4_usages = vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst
+            | vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eInputAttachment;
+        vk::ImageFormatProperties rgba4_properties;
+        const auto rgba4_result = physical_device.getImageFormatProperties(vk::Format::eR4G4B4A4UnormPack16,
+            vk::ImageType::e2D, vk::ImageTiling::eOptimal, rgba4_usages, {}, &rgba4_properties);
+        if (rgba4_result != vk::Result::eSuccess && rgba4_result != vk::Result::eErrorFormatNotSupported) {
+            LOG_ERROR("Failed to query RGBA4444 surface support: {}", vk::to_string(rgba4_result));
+            return false;
+        }
+        support_native_rgba4_surface = rgba4_result == vk::Result::eSuccess
+            && (rgba4_features & required_rgba4_features) == required_rgba4_features;
+        LOG_INFO("Vulkan RGBA4444 optimal tiling features: {}; surface usage query: {}",
+            vk::to_string(rgba4_features), vk::to_string(rgba4_result));
+
 #ifdef __ANDROID__
         if (custom_driver_requested) {
             if (android_driver::is_custom_driver_loaded(
@@ -622,6 +672,11 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
         bool support_buffer_device_address = false;
         bool support_external_memory = false;
         bool support_shader_interlock = false;
+        bool support_image_view_usage = false;
+        bool support_depth_clip_enable = false;
+        bool support_depth_range_unrestricted = false;
+        bool support_depth_clamp_zero_one = false;
+        bool support_float_controls = false;
         const std::map<std::string_view, bool *> optional_extensions = {
             { vk::KHRGetMemoryRequirements2ExtensionName, &temp_bool },
             // can be used by vma to improve performance
@@ -630,6 +685,8 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
             { vk::EXTGlobalPriorityExtensionName, &support_global_priority },
             // can be used to specify which format will be used by mutable images
             { vk::KHRImageFormatListExtensionName, &surface_cache.support_image_format_specifier },
+            // allows sRGB views to exclude storage usage inherited from UNORM images
+            { vk::KHRMaintenance2ExtensionName, &support_image_view_usage },
             { vk::KHRExternalMemoryExtensionName, &temp_bool },
             { vk::KHRDeviceGroupExtensionName, &temp_bool },
             // can host memory directly be used for gxm memory
@@ -640,8 +697,15 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
             { vk::KHRUniformBufferStandardLayoutExtensionName, &support_standard_layout },
             // needed for FSR
             { vk::KHRShaderFloat16Int8ExtensionName, &support_fsr },
+            // halves that round as a Vita's do, on any GPU
+            { vk::KHRShaderFloatControlsExtensionName, &support_float_controls },
             // used for accurate programmable blending on desktop GPUs
             { vk::EXTFragmentShaderInterlockExtensionName, &support_shader_interlock },
+            // Preserve unnormalized floating-point depth without clipping or clamping.
+            { vk::EXTDepthClipEnableExtensionName, &support_depth_clip_enable },
+            { vk::EXTDepthRangeUnrestrictedExtensionName, &support_depth_range_unrestricted },
+            { vk::EXTDepthClampZeroOneExtensionName, &support_depth_clamp_zero_one },
+            { vk::KHRDepthClampZeroOneExtensionName, &support_depth_clamp_zero_one },
 #ifdef __APPLE__
             // Needed to create the MoltenVK device
             { vk::KHRPortabilitySubsetExtensionName, &temp_bool },
@@ -666,6 +730,24 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
                 *it->second = true;
                 device_extensions.push_back(it->first.data());
             }
+        }
+
+        support_unclamped_depth = support_depth_clip_enable && support_depth_range_unrestricted && support_depth_clamp_zero_one;
+        if (support_unclamped_depth) {
+            auto features = physical_device.getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceDepthClipEnableFeaturesEXT, vk::PhysicalDeviceDepthClampZeroOneFeaturesEXT>();
+            support_unclamped_depth = features.get<vk::PhysicalDeviceDepthClipEnableFeaturesEXT>().depthClipEnable
+                && features.get<vk::PhysicalDeviceDepthClampZeroOneFeaturesEXT>().depthClampZeroOne;
+        }
+        // Without depthClampZeroOne, depth outside the viewport range is undefined,
+        // even with depth clipping disabled and depth_range_unrestricted enabled.
+        if (!support_unclamped_depth) {
+            std::erase_if(device_extensions, [](const char *name) {
+                const std::string_view extension(name);
+                return extension == vk::EXTDepthClipEnableExtensionName
+                    || extension == vk::EXTDepthRangeUnrestrictedExtensionName
+                    || extension == vk::EXTDepthClampZeroOneExtensionName
+                    || extension == vk::KHRDepthClampZeroOneExtensionName;
+            });
         }
 
         bool support_memory_mapping = true;
@@ -737,6 +819,17 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
             auto props = physical_device.getFeatures2KHR<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceShaderFloat16Int8Features>();
             support_fsr = static_cast<bool>(props.get<vk::PhysicalDeviceShaderFloat16Int8Features>().shaderFloat16);
         }
+        // AMD already rounds halves to nearest without them, and declaring them made a frame 5% slower on a Vega iGPU
+        if (support_fsr && support_float_controls && physical_device_properties.vendorID != 0x1002) {
+            auto props = physical_device.getProperties2KHR<vk::PhysicalDeviceProperties2, vk::PhysicalDeviceFloatControlsProperties>();
+            const auto &float_controls = props.get<vk::PhysicalDeviceFloatControlsProperties>();
+            features.f16_float_controls = float_controls.shaderRoundingModeRTEFloat16 && float_controls.shaderDenormPreserveFloat16;
+        }
+        // shaderFloat16 is only enabled along with FSR. AMD rounds halves to nearest without float controls. Elsewhere,
+        // packHalf2x16 may truncate, where a Vita rounds each half to the nearest even.
+        features.use_f16_conversion = support_fsr && (features.f16_float_controls || physical_device_properties.vendorID == 0x1002);
+        if (features.use_f16_conversion)
+            LOG_INFO("Converting halves with OpFConvert{}", features.f16_float_controls ? ", rounding to nearest even with float controls" : "");
 
         if (support_rasterized_order_access) {
             auto props = physical_device.getFeatures2KHR<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT>();
@@ -746,6 +839,10 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
         }
 
         support_shader_interlock &= static_cast<bool>(physical_device_features.fragmentStoresAndAtomics);
+        if (support_shader_interlock && !support_image_view_usage) {
+            LOG_WARN("Shader interlock disabled: VK_KHR_maintenance2 is required for separate sRGB attachment and UNORM storage views");
+            support_shader_interlock = false;
+        }
         if (support_shader_interlock) {
             auto props = physical_device.getFeatures2KHR<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT>();
             support_shader_interlock = static_cast<bool>(props.get<vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT>().fragmentShaderSampleInterlock);
@@ -757,7 +854,9 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
             vk::PhysicalDeviceUniformBufferStandardLayoutFeatures,
             vk::PhysicalDeviceShaderFloat16Int8Features,
             vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT,
-            vk::PhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT>
+            vk::PhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT,
+            vk::PhysicalDeviceDepthClipEnableFeaturesEXT,
+            vk::PhysicalDeviceDepthClampZeroOneFeaturesEXT>
             device_info{
                 vk::DeviceCreateInfo{
                     .pEnabledFeatures = &enabled_features },
@@ -771,10 +870,19 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
                 vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT{
                     .fragmentShaderSampleInterlock = VK_TRUE },
                 vk::PhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT{
-                    .rasterizationOrderColorAttachmentAccess = VK_TRUE }
+                    .rasterizationOrderColorAttachmentAccess = VK_TRUE },
+                vk::PhysicalDeviceDepthClipEnableFeaturesEXT{
+                    .depthClipEnable = VK_TRUE },
+                vk::PhysicalDeviceDepthClampZeroOneFeaturesEXT{
+                    .depthClampZeroOne = VK_TRUE }
             };
         device_info.get().setQueueCreateInfos(queue_infos);
         device_info.get().setPEnabledExtensionNames(device_extensions);
+
+        if (!support_unclamped_depth) {
+            device_info.unlink<vk::PhysicalDeviceDepthClipEnableFeaturesEXT>();
+            device_info.unlink<vk::PhysicalDeviceDepthClampZeroOneFeaturesEXT>();
+        }
 
         if (!support_memory_mapping)
             device_info.unlink<vk::PhysicalDeviceBufferDeviceAddressFeatures>();
@@ -875,6 +983,15 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
         default_image.transition_to(cmd_buffer, vkutil::ImageLayout::StorageImage);
         vkutil::end_single_time_command(device, general_queue, general_command_pool, cmd_buffer);
 
+        // the mask of the render targets that don't need one
+        default_mask = vkutil::Image(1, 1, vk::Format::eR8G8B8A8Unorm);
+        default_mask.init_image(vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eTransferDst);
+        {
+            vk::CommandBuffer mask_cmd = vkutil::create_single_time_command(device, general_command_pool);
+            default_mask.transition_to(mask_cmd, vkutil::ImageLayout::StorageImage);
+            vkutil::end_single_time_command(device, general_queue, general_command_pool, mask_cmd);
+        }
+
         // create the default sampler
         vk::SamplerCreateInfo sampler_info{
             .magFilter = vk::Filter::eLinear,
@@ -914,14 +1031,18 @@ bool VKState::create(std::unique_ptr<renderer::State> &state, const Config &conf
     }
 
     support_fsr &= static_cast<bool>(screen_renderer.surface_capabilities.supportedUsageFlags & vk::ImageUsageFlagBits::eStorage);
+    // The FSR storage shaders write rgba8; BGRA8 swapchain views are not format-compatible.
+    support_fsr &= screen_renderer.surface_format.format == vk::Format::eR8G8B8A8Unorm;
+    support_fsr &= static_cast<bool>(physical_device.getFormatProperties(screen_renderer.surface_format.format).optimalTilingFeatures & vk::FormatFeatureFlagBits::eStorageImage);
 
-    return true;
+    return init();
 }
 
 void VKState::late_init(const Config &cfg, const std::string_view game_id, MemState &mem) {
     this->mem = &mem;
 
     bool use_high_accuracy = cfg.current_config.high_accuracy;
+    features.emulate_vita_precision = use_high_accuracy;
 
     // shader interlock is more accurate but slower
     if (features.support_shader_interlock && use_high_accuracy) {
@@ -931,6 +1052,10 @@ void VKState::late_init(const Config &cfg, const std::string_view game_id, MemSt
         features.direct_fragcolor = true;
         features.support_shader_interlock = false;
     }
+
+    LOG_INFO("Vulkan RGBA4444 render surfaces: {}",
+        features.support_shader_interlock ? "RGBA8 fallback (typed storage image required by shader interlock)"
+                                          : (support_native_rgba4_surface ? "native" : "RGBA8 fallback (native surface usages unsupported)"));
 
     // texture viewport is faster but not entirely accurate
     if (support_standard_layout && !use_high_accuracy) {
@@ -983,6 +1108,11 @@ void VKState::late_init(const Config &cfg, const std::string_view game_id, MemSt
     pipeline_cache.init(support_rasterized_order_access);
 
     texture_cache.init(true, texture_folder(), game_id);
+
+    // The gpu wait thread runs before any command, so a request queued without a context, like a
+    // transfer's sync signal, and a finish both find it
+    if (features.enable_memory_mapping && !gpu_request_wait_thread.joinable())
+        gpu_request_wait_thread = std::thread(&VKState::wait_thread_function, this, std::cref(mem));
 }
 
 void VKState::cleanup() {
@@ -994,6 +1124,14 @@ void VKState::cleanup() {
     device.waitIdle();
 
     request_queue.abort();
+    if (gpu_request_wait_thread.joinable())
+        gpu_request_wait_thread.join();
+
+    // callbacks that were never run still own their std::function
+    for (auto pending = request_queue.take_all(); !pending.empty(); pending.pop()) {
+        if (auto *callback = std::get_if<CallbackRequest>(&pending.front()))
+            delete callback->callback;
+    }
 
     context = nullptr;
 
@@ -1037,6 +1175,7 @@ void VKState::cleanup() {
     buffer_trapping.trapped_buffers.clear();
 
     default_image.destroy();
+    default_mask.destroy();
     default_buffer.destroy();
 
     for (auto &pool : frame_descriptor_pools)
@@ -1077,7 +1216,9 @@ void VKState::cleanup() {
     gxp_ptr_map.clear();
     shaders_cache_hashs.clear();
     request_queue.reset();
+    frame_timestamp = 1;
     current_frame_idx = 1;
+    last_frame_waited = 0;
     last_scene_id = 0;
     shaders_count_compiled = 0;
     programs_count_pre_compiled = 0;
@@ -1111,33 +1252,15 @@ void VKState::render_frame(DisplayState &display, const GxmState &gxm, MemState 
 
     // store viewport for touch
     {
-        const float fb_w = static_cast<float>(screen_renderer.extent.width);
-        const float fb_h = static_cast<float>(screen_renderer.extent.height);
-        display.viewport_drawable_w = static_cast<int>(fb_w);
-        display.viewport_drawable_h = static_cast<int>(fb_h);
-        if (fb_h > 0.0f) {
-            const float window_aspect = fb_w / fb_h;
-            constexpr float vita_aspect = static_cast<float>(DEFAULT_RES_WIDTH) / DEFAULT_RES_HEIGHT;
-            const bool pixel_perfect = fullscreen_hd_res_pixel_perfect && fullscreen
-                && !(screen_renderer.extent.width % DEFAULT_RES_WIDTH)
-                && !(screen_renderer.extent.height % (DEFAULT_RES_HEIGHT - 4));
-            if (stretch_the_display_area && !pixel_perfect) {
-                display.viewport_x = 0.0f;
-                display.viewport_y = 0.0f;
-                display.viewport_w = fb_w;
-                display.viewport_h = fb_h;
-            } else if ((window_aspect > vita_aspect) && !pixel_perfect) {
-                display.viewport_w = fb_h * vita_aspect;
-                display.viewport_h = fb_h;
-                display.viewport_x = (fb_w - display.viewport_w) / 2.0f;
-                display.viewport_y = 0.0f;
-            } else {
-                display.viewport_w = fb_w;
-                display.viewport_h = fb_w / vita_aspect;
-                display.viewport_x = 0.0f;
-                display.viewport_y = (fb_h - display.viewport_h) / 2.0f;
-            }
-        }
+        std::lock_guard<std::mutex> guard(display.display_info_mutex);
+        display.viewport_frame_size = frame.image_size;
+        display.viewport_drawable_w = static_cast<int>(screen_renderer.extent.width);
+        display.viewport_drawable_h = static_cast<int>(screen_renderer.extent.height);
+        const DisplayRect rect = display_rect(display_aspect_ratio(frame.image_size.x, frame.image_size.y), screen_renderer.extent.width, screen_renderer.extent.height);
+        display.viewport_x = rect.x;
+        display.viewport_y = rect.y;
+        display.viewport_w = rect.w;
+        display.viewport_h = rect.h;
     }
 
     if (has_overlays && screen_renderer.current_cmd_buffer) {
@@ -1147,7 +1270,11 @@ void VKState::render_frame(DisplayState &display, const GxmState &gxm, MemState 
             screen_renderer.swapchain_image_idx);
     }
 
-    if (frame.base) {
+    // a frame larger than the device can create as an image can't be shown, it is left black
+    const uint32_t max_image_dimension = physical_device_properties.limits.maxImageDimension2D;
+    const bool frame_too_large = frame.base && (static_cast<uint32_t>(frame.image_size.x) > max_image_dimension || static_cast<uint32_t>(frame.image_size.y) > max_image_dimension);
+
+    if (frame.base && !frame_too_large) {
         // Check if the surface exists
         Viewport viewport;
         viewport.width = static_cast<uint32_t>(frame.image_size.x * res_multiplier);
@@ -1157,7 +1284,10 @@ void VKState::render_frame(DisplayState &display, const GxmState &gxm, MemState 
         vk::ImageView surface_handle = surface_cache.sourcing_color_surface_for_presentation(
             frame.base, frame.pitch, viewport);
 
-        if (!surface_handle) {
+        // the frame is uploaded through the staging buffer, a frame that doesn't fit in it is left black
+        const bool fits_in_staging = static_cast<uint64_t>(frame.pitch) * static_cast<uint64_t>(frame.image_size.y) * 4 <= ScreenRenderer::STAGING_SIZE;
+
+        if (!surface_handle && fits_in_staging) {
             vkutil::Image &vita_surface = screen_renderer.vita_surface[screen_renderer.swapchain_image_idx];
             if (frame.image_size.x != vita_surface.width || frame.image_size.y != vita_surface.height) {
                 // re-create the image
@@ -1167,7 +1297,7 @@ void VKState::render_frame(DisplayState &display, const GxmState &gxm, MemState 
             }
 
             // copy surface to staging buffer
-            const vk::DeviceSize texture_data_size = frame.pitch * frame.image_size.y * 4;
+            const uint32_t texture_data_size = frame.pitch * frame.image_size.y * 4;
             memcpy(screen_renderer.vita_surface_staging_info.pMappedData, frame.base.get(mem), texture_data_size);
 
             // copy staging buffer to image
@@ -1197,8 +1327,13 @@ void VKState::render_frame(DisplayState &display, const GxmState &gxm, MemState 
             layout = vk::ImageLayout::eShaderReadOnlyOptimal;
         }
 
-        screen_renderer.render(surface_handle, layout, viewport);
-    } else if (has_overlays) {
+        if (surface_handle) {
+            screen_renderer.frame_aspect = display_aspect_ratio(frame.image_size.x, frame.image_size.y);
+            screen_renderer.render(surface_handle, layout, viewport);
+        } else {
+            screen_renderer.begin_default_render_pass();
+        }
+    } else if (has_overlays || frame_too_large) {
         screen_renderer.begin_default_render_pass();
     }
 
@@ -1243,6 +1378,10 @@ uint32_t VKState::get_features_mask() {
             bool use_memory_mapping : 1;
             bool use_rgb_attributes : 1;
             bool use_scaled_attributes : 1;
+            bool use_f16_conversion : 1;
+            bool use_unclamped_depth : 1;
+            bool f16_float_controls : 1;
+            bool emulate_vita_precision : 1;
         };
         uint32_t value;
     } features_mask;
@@ -1254,12 +1393,16 @@ uint32_t VKState::get_features_mask() {
     features_mask.use_memory_mapping = features.enable_memory_mapping;
     features_mask.use_rgb_attributes = features.support_rgb_attributes;
     features_mask.use_scaled_attributes = pipeline_cache.support_scaled_vertex_attribute;
+    features_mask.use_f16_conversion = features.use_f16_conversion;
+    features_mask.use_unclamped_depth = support_unclamped_depth;
+    features_mask.f16_float_controls = features.f16_float_controls;
+    features_mask.emulate_vita_precision = features.emulate_vita_precision;
 
     return features_mask.value;
 }
 
 int VKState::get_supported_filters() {
-    int filters = static_cast<int>(Filter::NEAREST) | static_cast<int>(Filter::BILINEAR) | static_cast<int>(Filter::BICUBIC) | static_cast<int>(Filter::FXAA);
+    int filters = static_cast<int>(Filter::NEAREST) | static_cast<int>(Filter::BILINEAR) | static_cast<int>(Filter::BICUBIC) | static_cast<int>(Filter::FXAA) | static_cast<int>(Filter::SMAA);
     if (support_fsr)
         filters |= static_cast<int>(Filter::FSR);
     return filters;
@@ -1279,7 +1422,7 @@ bool VKState::map_memory(MemState &mem, Ptr<void> address, uint32_t size) {
     assert(features.enable_memory_mapping);
     // the address should be 4K aligned
     assert((address.address() & 4095) == 0);
-    constexpr vk::BufferUsageFlags mapped_memory_flags = vk::BufferUsageFlagBits::eIndexBuffer | vk::BufferUsageFlagBits::eVertexBuffer | vk::BufferUsageFlagBits::eShaderDeviceAddress | vk::BufferUsageFlagBits::eTransferDst;
+    constexpr vk::BufferUsageFlags mapped_memory_flags = vk::BufferUsageFlagBits::eIndexBuffer | vk::BufferUsageFlagBits::eVertexBuffer | vk::BufferUsageFlagBits::eShaderDeviceAddress | vk::BufferUsageFlagBits::eTransferDst | vk::BufferUsageFlagBits::eTransferSrc;
 
     auto find_mem_type_with_flag = [&](const vk::MemoryPropertyFlags flags, uint32_t hardware_types) {
         while (hardware_types != 0) {
@@ -1387,7 +1530,7 @@ bool VKState::map_memory(MemState &mem, Ptr<void> address, uint32_t size) {
         vk::BufferDeviceAddressInfoKHR address_info{
             .buffer = mapped_buffer
         };
-        const uint64_t buffer_address = device.getBufferAddress(address_info);
+        const uintptr_t buffer_address = device.getBufferAddress(address_info);
 
         add_external_mapping(mem, address.address(), size, reinterpret_cast<uint8_t *>(mapped_location));
         mapped_memories[address.address()] = { address.address(), ExternalBuffer{ device_memory, buffer }, mapped_buffer, size, buffer_address };
@@ -1406,19 +1549,22 @@ bool VKState::map_memory(MemState &mem, Ptr<void> address, uint32_t size) {
             .requiredFlags = vk::MemoryPropertyFlagBits::eHostCoherent,
             .preferredFlags = vk::MemoryPropertyFlagBits::eHostCached,
         };
-        buffer.init_buffer(mapped_memory_flags, memory_mapped_alloc);
-        const uint64_t buffer_ptr_val = std::bit_cast<uint64_t>(buffer.mapped_data);
-        const uint64_t buffer_offset = align(buffer_ptr_val, KiB(4)) - buffer_ptr_val;
+        // ask for a 4 KiB aligned buffer so the host memory already is, the offset below is then 0 and
+        // the buffer offsets (surface copies for example) keep the alignment of the guest address
+        buffer.init_buffer(mapped_memory_flags, memory_mapped_alloc, KiB(4));
+        const uintptr_t buffer_ptr_val = std::bit_cast<uintptr_t>(buffer.mapped_data);
+        const uintptr_t buffer_offset = align(buffer_ptr_val, KiB(4)) - buffer_ptr_val;
         buffer.mapped_data = std::bit_cast<void *>(buffer_ptr_val + buffer_offset);
+        LOG_DEBUG_IF(buffer_offset != 0, "The page table buffer for 0x{:X} starts {} bytes before the 4 KiB boundary", address.address(), buffer_offset);
 
         vk::BufferDeviceAddressInfoKHR address_info{
             .buffer = buffer.buffer
         };
-        const uint64_t buffer_address = device.getBufferAddress(address_info) + buffer_offset;
+        const vk::DeviceAddress buffer_address = device.getBufferAddress(address_info) + buffer_offset;
         const vk::Buffer mapped_buffer = buffer.buffer;
 
         add_external_mapping(mem, address.address(), size, static_cast<uint8_t *>(buffer.mapped_data));
-        mapped_memories[address.address()] = { address.address(), std::move(buffer), mapped_buffer, size, buffer_address };
+        mapped_memories[address.address()] = { address.address(), std::move(buffer), mapped_buffer, size, buffer_address, static_cast<uint32_t>(buffer_offset) };
         break;
     }
 
@@ -1479,7 +1625,7 @@ bool VKState::map_memory(MemState &mem, Ptr<void> address, uint32_t size) {
         vk::BufferDeviceAddressInfoKHR address_info{
             .buffer = mapped_buffer
         };
-        const uint64_t buffer_address = device.getBufferAddress(address_info);
+        const vk::DeviceAddress buffer_address = device.getBufferAddress(address_info);
 
         mapped_memories[address.address()] = { address.address(), ExternalBuffer{ device_memory, nullptr }, mapped_buffer, size, buffer_address };
         break;
@@ -1492,7 +1638,7 @@ bool VKState::map_memory(MemState &mem, Ptr<void> address, uint32_t size) {
         vk::BufferDeviceAddressInfoKHR address_info{
             .buffer = buffer.buffer
         };
-        const uint64_t buffer_address = device.getBufferAddress(address_info);
+        const vk::DeviceAddress buffer_address = device.getBufferAddress(address_info);
         const vk::Buffer mapped_buffer = buffer.buffer;
         mapped_memories[address.address()] = { address.address(), std::move(buffer), mapped_buffer, size, buffer_address };
         break;
@@ -1565,10 +1711,11 @@ std::tuple<vk::Buffer, uint32_t> VKState::get_matching_mapping(const Ptr<void> a
         return { nullptr, 0 };
     }
 
-    return std::make_tuple(mapped_memory->second.buffer, address.address() - mapped_memory->first);
+    // the mapped guest memory may start after the beginning of the buffer (page table method)
+    return std::make_tuple(mapped_memory->second.buffer, mapped_memory->second.buffer_offset + address.address() - mapped_memory->first);
 }
 
-uint64_t VKState::get_matching_device_address(const Address address) {
+uintptr_t VKState::get_matching_device_address(const Address address) {
     auto mapped_memory = mapped_memories.lower_bound(address);
     if (mapped_memory == mapped_memories.end()
         || mapped_memory->first + mapped_memory->second.size < address) {
@@ -1697,6 +1844,9 @@ renderer::VulkanDeviceInfo renderer::enumerate_vulkan_devices(const std::string 
 
         std::vector<const char *> instance_extensions;
         bool has_properties2 = false;
+#ifdef __APPLE__
+        bool has_portability_extension = false;
+#endif
         for (const vk::ExtensionProperties &prop : vk::enumerateInstanceExtensionProperties(nullptr, dispatch)) {
             const std::string_view name(prop.extensionName.data());
             if (name == vk::KHRGetPhysicalDeviceProperties2ExtensionName) {
@@ -1705,14 +1855,17 @@ renderer::VulkanDeviceInfo renderer::enumerate_vulkan_devices(const std::string 
             }
 #ifdef __APPLE__
             else if (name == vk::KHRPortabilityEnumerationExtensionName) {
-                instance_extensions.push_back(vk::KHRPortabilityEnumerationExtensionName);
+                has_portability_extension = true;
             }
 #endif
         }
 
+#ifdef __APPLE__
+        const auto portability_flags = configure_portability_enumeration(instance_extensions, has_portability_extension);
+#endif
         vk::InstanceCreateInfo instance_info{
 #ifdef __APPLE__
-            .flags = vk::InstanceCreateFlagBits::eEnumeratePortabilityKHR,
+            .flags = portability_flags,
 #endif
             .pApplicationInfo = &app_info,
         };
@@ -1745,7 +1898,7 @@ renderer::VulkanDeviceInfo renderer::enumerate_vulkan_devices(const std::string 
 
 namespace renderer::vulkan {
 
-void VKState::precompile_shader(const ShadersHash &hash) {
+void VKState::precompile_shader(const ShadersHash &hash, const Config &) {
     Sha256Hash empty_hash{};
     if (hash.vert != empty_hash) {
         pipeline_cache.precompile_shader(hash.vert);
@@ -1758,9 +1911,52 @@ void VKState::precompile_shader(const ShadersHash &hash) {
     LOG_INFO("Program Compiled {}/{}", programs_count_pre_compiled, shaders_cache_hashs.size());
 }
 
+void VKState::precompile_shaders(const std::vector<ShadersHash> &hashes, const Config &, const PrecompileProgress &on_progress) {
+    const auto report = [&](PrecompileStage stage, int done, int total) {
+        if (on_progress)
+            on_progress(stage, done, total);
+    };
+
+    // the shaders of these programs, each one once
+    std::vector<Sha256Hash> to_load;
+    {
+        const Sha256Hash empty_hash{};
+        std::set<Sha256Hash> listed;
+        for (const ShadersHash &hash : hashes) {
+            for (const Sha256Hash &shader : { hash.vert, hash.frag }) {
+                if (shader != empty_hash && !pipeline_cache.has_shader(shader) && listed.insert(shader).second)
+                    to_load.push_back(shader);
+            }
+        }
+    }
+
+    // Loading: read the shaders, or translate them again
+    const int total = static_cast<int>(to_load.size());
+    std::vector<std::vector<uint32_t>> sources(to_load.size());
+    report(PrecompileStage::Loading, 0, total);
+    for (int i = 0; i < total; i++) {
+        if (render_abort.load(std::memory_order_relaxed))
+            return;
+        sources[i] = pipeline_cache.load_precompiled_source(to_load[i], true);
+        report(PrecompileStage::Loading, i + 1, total);
+    }
+
+    // Compiling: make the shader modules, the pipelines come from the pipeline cache once used
+    report(PrecompileStage::Compiling, 0, total);
+    for (int i = 0; i < total; i++) {
+        if (render_abort.load(std::memory_order_relaxed))
+            return;
+        pipeline_cache.create_precompiled_module(to_load[i], sources[i]);
+        sources[i] = {};
+        report(PrecompileStage::Compiling, i + 1, total);
+    }
+
+    programs_count_pre_compiled += static_cast<uint32_t>(hashes.size());
+    LOG_INFO("Programs compiled: {}/{}", programs_count_pre_compiled, shaders_cache_hashs.size());
+}
+
 void VKState::preclose_action() {
     // Stop the GPU request wait thread before destruction begins.
-    // VKState (owns the queue) is destroyed before VKContext (owns the thread).
     request_queue.abort();
 
     // make sure we are in a game
@@ -1790,6 +1986,23 @@ BufferTrapping::BufferTrapping(VKState &state)
     : state(state) {}
 
 TrappedBuffer *BufferTrapping::access_buffer(Address addr, uint32_t size, MemState &mem, bool always_trap, bool cover_everything) {
+    // The declared size is an upper bound, not what the game allocated: copy the part that is
+    // mapped rather than refusing the whole buffer
+    {
+        auto mem_it = state.mapped_memories.lower_bound(addr);
+        if (mem_it == state.mapped_memories.end() || mem_it->first + mem_it->second.size <= addr) {
+            LOG_ERROR("Buffer at address {} is not mapped", log_hex(addr));
+            temp_buffer.size = 0;
+            temp_buffer.extra = ~0;
+            return &temp_buffer;
+        }
+        const uint32_t available = mem_it->first + mem_it->second.size - addr;
+        if (size > available) {
+            LOG_WARN_ONCE("Buffer at address {} ({} bytes) runs past its mapped block, copying the {} bytes that are mapped", log_hex(addr), size, available);
+            size = available;
+        }
+    }
+
     const bool is_buffer_small = (size < 3 * KiB(4));
 
     if (is_buffer_small && always_trap) {

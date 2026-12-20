@@ -25,9 +25,20 @@
 
 TRACY_MODULE_NAME(SceAppMgr);
 
-EXPORT(SceInt32, __sceAppMgrGetAppState, SceAppMgrAppState *appState, SceUInt32 sizeofSceAppMgrAppState, SceUInt32 buildVersion) {
+EXPORT(SceInt32, __sceAppMgrGetAppState, Ptr<SceAppMgrAppState> appState, SceUInt32 sizeofSceAppMgrAppState, SceUInt32 buildVersion) {
     TRACY_FUNC(__sceAppMgrGetAppState, appState, sizeofSceAppMgrAppState, buildVersion);
-    memset(appState, 0, sizeofSceAppMgrAppState);
+    // The newest build version the call takes
+    constexpr SceUInt32 max_build_version = 0x03650011;
+    const bool bad_args = sizeofSceAppMgrAppState != sizeof(SceAppMgrAppState) || buildVersion > max_build_version;
+    if (!bad_args && !appState)
+        return RET_ERROR(SCE_APPMGR_ERROR_NULL_POINTER);
+
+    // The state is written also when the size or the version is wrong
+    const SceAppMgrAppState state{};
+    if (appState && !copy_to_guest(emuenv.mem, appState.address(), &state, sizeof(state)))
+        return RET_ERROR(SCE_KERNEL_ERROR_INVALID_MEMORY_ACCESS);
+    if (bad_args)
+        return RET_ERROR(SCE_APPMGR_ERROR_INVALID);
 
     return STUBBED("Set to 0.");
 }
@@ -189,9 +200,22 @@ EXPORT(int, _sceAppMgrGetAppMgrState) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, _sceAppMgrGetAppParam) {
-    TRACY_FUNC(_sceAppMgrGetAppParam);
-    return UNIMPLEMENTED();
+// The size sceAppMgrGetAppParam writes at most, without a terminator if the URI fills it
+constexpr size_t APP_PARAM_SIZE = 1024;
+
+EXPORT(SceInt32, _sceAppMgrGetAppParam, char *param) {
+    TRACY_FUNC(_sceAppMgrGetAppParam, param);
+    if (!param)
+        return RET_ERROR(SCE_APPMGR_ERROR_NULL_POINTER);
+
+    // Only the first call gets the launch URI, the ones after it get an empty string
+    const std::optional<std::string> uri = emuenv.take_launch_uri();
+    if (!uri) {
+        param[0] = '\0';
+        return SCE_APPMGR_ERROR_APP_PARAM_READ;
+    }
+    memcpy(param, uri->c_str(), std::min(uri->size() + 1, APP_PARAM_SIZE));
+    return 0;
 }
 
 EXPORT(int, _sceAppMgrGetAppParam2) {

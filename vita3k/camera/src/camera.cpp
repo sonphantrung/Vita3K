@@ -20,9 +20,9 @@
 #include <array>
 #include <camera/camera.h>
 #include <camera/state.h>
-#include <rtc/rtc.h>
 #include <stb_image.h>
 #include <util/log.h>
+#include <util/time.h>
 
 #include <SDL3/SDL_camera.h>
 #include <SDL3/SDL_timer.h>
@@ -224,8 +224,7 @@ int Camera::set_attribute(CameraAttributes attribute, int value) {
     return 0;
 }
 
-int Camera::open(SceCameraInfo *info, uint64_t base_tick, uint64_t start_tick) {
-    tick_diff_us = rtc_get_ticks(base_tick) - start_tick - (SDL_GetTicksNS() / SDL_NS_PER_US);
+int Camera::open(SceCameraInfo *info) {
     this->is_opened = true;
     this->info = {};
     memcpy(&(this->info), info, std::min<size_t>(sizeof(SceCameraInfo), info->size));
@@ -270,11 +269,13 @@ int Camera::start() {
     return 0;
 }
 
-int Camera::read(SceCameraRead *read, void *pIBase, void *pUBase, void *pVBase, SceSize sizeIBase, SceSize sizeUBase, SceSize sizeVBase) {
+int Camera::read(SceCameraRead *read, void *pIBase, void *pUBase, void *pVBase, SceSize sizeIBase, SceSize sizeUBase, SceSize sizeVBase, uint64_t process_start) {
     const std::lock_guard lock(pImpl->frame_mutex);
     constexpr uint64_t minimal_delay_ns = SDL_NS_PER_US; // arbitrary value
     uint64_t sdl_current_time_ns = SDL_GetTicksNS();
     uint64_t sdl_current_time_us = sdl_current_time_ns / SDL_NS_PER_US;
+    // Both clocks are read together at each read, so a drift between them doesn't add up
+    const uint64_t to_process_time = util::steady_time_us() - process_start - sdl_current_time_us;
     if (next_frame_timestamp_us == 0) {
         next_frame_timestamp_us = sdl_current_time_us;
     } else {
@@ -291,7 +292,7 @@ int Camera::read(SceCameraRead *read, void *pIBase, void *pUBase, void *pVBase, 
         }
     }
     // next frame
-    last_frame_timestamp_us = next_frame_timestamp_us;
+    last_frame_timestamp_us = next_frame_timestamp_us + to_process_time;
     next_frame_timestamp_us = next_frame_timestamp_us + frame_interval_us;
     if (type == CameraType::WebCamera) {
         Uint64 timestampNS = 0;
@@ -314,7 +315,7 @@ int Camera::read(SceCameraRead *read, void *pIBase, void *pUBase, void *pVBase, 
             pImpl->frame.reset(SDL_DuplicateSurface(surface));
             SDL_ReleaseCameraFrame(pImpl->sdl_camera.get(), surface);
             LOG_ERROR_IF(!pImpl->frame, "Failed to duplicate camera surface: {}", SDL_GetError());
-            last_frame_timestamp_us = timestampNS / SDL_NS_PER_US + tick_diff_us;
+            last_frame_timestamp_us = timestampNS / SDL_NS_PER_US + to_process_time;
         }
     }
     read->frame = frame_idx++;
@@ -325,34 +326,35 @@ int Camera::read(SceCameraRead *read, void *pIBase, void *pUBase, void *pVBase, 
             sizeIBase = std::min(sizeIBase, (SceSize)(pImpl->frame->pitch * pImpl->frame->h));
             sizeUBase = std::min(sizeUBase, (SceSize)(pImpl->frame->pitch * pImpl->frame->h / 4));
             sizeVBase = std::min(sizeVBase, (SceSize)(pImpl->frame->pitch * pImpl->frame->h / 4));
-            memcpy(pIBase, (uint8_t *)pImpl->frame->pixels, sizeIBase);
-            memcpy(pVBase, (uint8_t *)pImpl->frame->pixels + (pImpl->frame->pitch * pImpl->frame->h), sizeUBase);
-            memcpy(pUBase, (uint8_t *)pImpl->frame->pixels + (pImpl->frame->pitch * pImpl->frame->h * 5 / 4), sizeVBase);
+            memcpy(pIBase, reinterpret_cast<uint8_t *>(pImpl->frame->pixels), sizeIBase);
+            memcpy(pVBase, reinterpret_cast<uint8_t *>(pImpl->frame->pixels) + (pImpl->frame->pitch * pImpl->frame->h), sizeUBase);
+            memcpy(pUBase, reinterpret_cast<uint8_t *>(pImpl->frame->pixels) + (pImpl->frame->pitch * pImpl->frame->h * 5 / 4), sizeVBase);
         } else if (this->info.format == SCE_CAMERA_FORMAT_YUV422_PLANE) {
             // convert SDL_PIXELFORMAT_YUY2 Y0+U0+Y1+V0 to planar format
             const int width = pImpl->frame->w;
             const int height = pImpl->frame->h;
-            if (sizeIBase < (SceSize)(width * height) || sizeUBase < (SceSize)((width / 2) * height) || sizeVBase < (SceSize)((width / 2) * height)) {
-                LOG_ERROR_ONCE("Buffer sizes too small for YUV422 planar conversion: IBase {}, UBase {}, VBase {}, required I {}, U {}, V {}", sizeIBase, sizeUBase, sizeVBase, width * height, (width / 2) * height, (width / 2) * height);
-                return SCE_CAMERA_ERROR_PARAM;
-            }
             if (!SDL_LockSurface(pImpl->frame.get())) {
                 LOG_ERROR("Failed to lock camera frame surface: {}", SDL_GetError());
                 goto BAD_FRAME;
             };
-            uint8_t const *packed = (uint8_t *)pImpl->frame->pixels;
-            uint8_t *Y = (uint8_t *)pIBase;
-            uint8_t *U = (uint8_t *)pUBase;
-            uint8_t *V = (uint8_t *)pVBase;
+            uint8_t const *packed = reinterpret_cast<uint8_t *>(pImpl->frame->pixels);
+            uint8_t *Y = reinterpret_cast<uint8_t *>(pIBase);
+            uint8_t *U = reinterpret_cast<uint8_t *>(pUBase);
+            uint8_t *V = reinterpret_cast<uint8_t *>(pVBase);
             int pitch = pImpl->frame->pitch;
             for (ptrdiff_t y = 0; y < height; y++) {
                 uint8_t const *row = packed + y * pitch;
                 for (ptrdiff_t x = 0; x < width; x += 2) {
-                    ptrdiff_t pair_idx = x / 2;
-                    Y[y * width + x] = row[pair_idx * 4];
-                    Y[y * width + x + 1] = row[pair_idx * 4 + 2];
-                    U[y * (width / 2) + pair_idx] = row[pair_idx * 4 + 1];
-                    V[y * (width / 2) + pair_idx] = row[pair_idx * 4 + 3];
+                    const size_t y_index = y * width + x;
+                    const size_t uv_index = y_index / 2;
+                    if (y_index < sizeIBase)
+                        Y[y_index] = row[x * 2];
+                    if (y_index + 1 < sizeIBase)
+                        Y[y_index + 1] = row[x * 2 + 2];
+                    if (uv_index < sizeUBase)
+                        U[uv_index] = row[x * 2 + 1];
+                    if (uv_index < sizeVBase)
+                        V[uv_index] = row[x * 2 + 3];
                 }
             }
             SDL_UnlockSurface(pImpl->frame.get());
@@ -408,7 +410,6 @@ void CameraState::deinit() {
         cam.last_frame_timestamp_us = 0;
         cam.next_frame_timestamp_us = 0;
         cam.frame_interval_us = 0;
-        cam.tick_diff_us = 0;
     }
     active_camera = SCE_CAMERA_DEVICE_UNKNOWN;
 }

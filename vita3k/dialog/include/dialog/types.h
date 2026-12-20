@@ -108,7 +108,7 @@ enum SceCommonDialogStatus {
     SCE_COMMON_DIALOG_STATUS_FINISHED = 2
 };
 
-enum SceCommonDialogResult {
+enum SceCommonDialogResult : SceInt32 {
     SCE_COMMON_DIALOG_RESULT_OK,
     SCE_COMMON_DIALOG_RESULT_USER_CANCELED,
     SCE_COMMON_DIALOG_RESULT_ABORTED
@@ -476,9 +476,10 @@ struct SceSaveDataDialogParam {
 
 struct SceSaveDataDialogSlotInfo {
     SceUInt32 isExist;
-    SceAppUtilSaveDataSlotParam *slotParam;
+    Ptr<SceAppUtilSaveDataSlotParam> slotParam;
     SceChar8 reserved[32];
 };
+static_assert(sizeof(SceSaveDataDialogSlotInfo) == 0x28);
 
 struct SceSaveDataDialogResult {
     SceInt32 mode;

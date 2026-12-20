@@ -21,6 +21,7 @@
 #include <mem/functions.h>
 #include <mem/util.h>
 
+#include <atomic>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -32,15 +33,24 @@ struct AllocMemPage {
 
 static_assert(sizeof(AllocMemPage) == 4);
 
-typedef uint8_t *PagePtr;
-typedef std::unique_ptr<uint8_t[], std::function<void(uint8_t *)>> Memory;
-typedef std::unique_ptr<AllocMemPage[]> AllocPageTable;
-typedef std::unique_ptr<PagePtr[]> PageTable;
-typedef std::map<int, std::string> PageNameMap;
+// The bits of a page's state
+// What the guest may do with the page, a MemPerm. None for a page that no allocation holds or that
+// isn't mapped to the guest.
+constexpr uint8_t PAGE_PERM_MASK = 0x3;
+// A protection holds the page back from the host, so an access to it faults
+constexpr uint8_t PAGE_PROTECTED = 0x4;
+
+using PageStates = std::unique_ptr<std::atomic<uint8_t>[]>;
+using PagePtr = uint8_t *;
+using Memory = std::unique_ptr<uint8_t[], std::function<void(uint8_t *)>>;
+using AllocPageTable = std::unique_ptr<AllocMemPage[]>;
+using PageTable = std::unique_ptr<PagePtr[]>;
+using PageNameMap = std::map<int, std::string>;
 
 struct ProtectBlockInfo {
     uint32_t size = 0;
     ProtectCallback callback;
+    ProtectResolveCallback resolve;
 };
 
 struct ProtectSegmentInfo {
@@ -55,7 +65,7 @@ struct ProtectSegmentInfo {
     }
 };
 
-typedef std::map<Address, ProtectSegmentInfo, std::greater<>> ProtectSegmentTrees;
+using ProtectSegmentTrees = std::map<Address, ProtectSegmentInfo, std::greater<>>;
 
 struct MemExternalMapping {
     Address address;
@@ -63,18 +73,24 @@ struct MemExternalMapping {
 };
 
 struct MemState {
-    std::mutex generation_mutex;
-    std::mutex protect_mutex;
+    // Guards everything below but the memory itself. Only the functions of mem take it, and the fault
+    // handler takes it too, so nothing that holds it touches guest memory that may fault.
+    std::mutex mutex;
 
     uint32_t host_page_size = 0;
     Memory memory;
     AllocPageTable alloc_table;
     BitmapAllocator allocator;
+    // The state of each page, its PAGE_ bits. Written with the mutex held, and read without it by
+    // the checks of a guest address.
+    PageStates pages;
     ProtectSegmentTrees protect_tree;
 
     PageNameMap page_name_map;
 
     bool use_page_table = false;
     PageTable page_table;
-    std::map<uint64_t, MemExternalMapping, std::greater<>> external_mapping;
+    std::map<uintptr_t, MemExternalMapping, std::greater<>> external_mapping;
+
+    std::atomic_flag invalid_access_logged;
 };

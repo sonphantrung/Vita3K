@@ -23,6 +23,7 @@
 TRACY_MODULE_NAME(SceThreadmgrForDriver);
 
 #include <kernel/state.h>
+#include <kernel/sync_primitives.h>
 
 EXPORT(int, ksceKernelCancelCallback) {
     return UNIMPLEMENTED();
@@ -78,7 +79,23 @@ EXPORT(int, ksceKernelCreateMsgPipe) {
 
 EXPORT(int, ksceKernelCreateMutex, const char *name, SceUInt attr, int init_count, SceKernelMutexOptParam *opt_param) {
     TRACY_FUNC(ksceKernelCreateMutex, name, attr, init_count, opt_param);
-    return CALL_EXPORT(_sceKernelCreateMutex, name, attr, init_count, opt_param);
+    // Kernel modules use attributes games can't, like 0x8000 for SceSysmodule's mutex
+    if (!name)
+        return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_ADDR);
+    // An openable mutex can't have a name it would be cut to, like one from an app
+    if ((attr & SCE_KERNEL_ATTR_OPENABLE) && strnlen(name, SCE_UID_NAMELEN + 1) > SCE_UID_NAMELEN)
+        return RET_ERROR(SCE_KERNEL_ERROR_UID_NAME_TOO_LONG);
+    if (const SceInt32 error = Mutex::check_create(attr, init_count, opt_param, true))
+        return RET_ERROR(error);
+
+    // The ceilings of kernel mutexes aren't applied
+    const ThreadStateRef thread = emuenv.kernel.get_thread(thread_id);
+    const auto mutex = Ref<Mutex>::make(attr, uid_name(name), init_count, thread, SCE_KERNEL_LOWEST_PRIORITY_KERNEL);
+    const SceUID uid = emuenv.kernel.objects.add(mutex, emuenv.kernel.get_next_uid());
+    // A mutex that isn't added is given back by its creator
+    if (uid < 0)
+        mutex->release_if_owned_by(*thread);
+    return uid;
 }
 
 EXPORT(int, ksceKernelCreateSema) {
@@ -90,10 +107,12 @@ EXPORT(int, ksceKernelCreateSimpleEvent) {
 }
 
 EXPORT(SceUID, ksceKernelCreateThread, const char *name, SceKernelThreadEntry entry, int initPriority, SceSize stackSize, SceUInt attr, int cpuAffinityMask, void *pOptParam) {
-    const ThreadStatePtr thread = emuenv.kernel.create_thread(emuenv.mem, name, entry.cast<void>(), initPriority, cpuAffinityMask, stackSize, nullptr);
+    if (stackSize == 0)
+        return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_STACK_SIZE);
+    const auto thread = emuenv.kernel.create_thread(emuenv.mem, uid_name(name), entry.cast<void>(), initPriority, cpuAffinityMask, stackSize, 0);
     if (!thread)
-        return RET_ERROR(SCE_KERNEL_ERROR_ERROR);
-    return thread->id;
+        return RET_ERROR(thread.error());
+    return (*thread)->id;
 }
 
 EXPORT(int, ksceKernelDeleteCallback) {
@@ -162,7 +181,7 @@ EXPORT(int, ksceKernelGetThreadCpuRegisters) {
 
 EXPORT(int, ksceKernelGetThreadCurrentPriority) {
     TRACY_FUNC(ksceKernelGetThreadCurrentPriority);
-    return CALL_EXPORT(sceKernelGetThreadCurrentPriority);
+    return emuenv.kernel.get_thread(thread_id)->get_priority();
 }
 
 EXPORT(int, ksceKernelGetThreadId) {
@@ -185,8 +204,9 @@ EXPORT(int, ksceKernelGetThreadTLSAddr) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, ksceKernelGetThreadmgrUIDClass) {
-    return UNIMPLEMENTED();
+EXPORT(SceInt32, ksceKernelGetThreadmgrUIDClass, SceUID uid) {
+    TRACY_FUNC(ksceKernelGetThreadmgrUIDClass, uid);
+    return CALL_EXPORT(sceKernelGetThreadmgrUIDClass, uid);
 }
 
 EXPORT(int, ksceKernelGetTimerBaseWide) {
@@ -205,7 +225,7 @@ EXPORT(int, ksceKernelLockFastMutex) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, ksceKernelLockMutex, SceUID mutexid, int lock_count, unsigned int *timeout) {
+EXPORT(int, ksceKernelLockMutex, SceUID mutexid, int lock_count, Ptr<SceUInt32> timeout) {
     TRACY_FUNC(ksceKernelLockMutex, mutexid, lock_count, timeout);
     return CALL_EXPORT(_sceKernelLockMutex, mutexid, lock_count, timeout);
 }
@@ -375,7 +395,7 @@ EXPORT(int, ksceKernelWaitSema) {
     return UNIMPLEMENTED();
 }
 
-EXPORT(int, ksceKernelWaitThreadEnd, SceUID thid, int *stat, SceUInt *timeout) {
+EXPORT(int, ksceKernelWaitThreadEnd, SceUID thid, Ptr<SceInt32> stat, Ptr<SceUInt32> timeout) {
     return CALL_EXPORT(_sceKernelWaitThreadEnd, thid, stat, timeout);
 }
 
